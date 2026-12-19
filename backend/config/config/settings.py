@@ -22,10 +22,7 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 
 # SECURITY WARNING: keep the secret key used in production secret!
 
-SECRET_KEY = os.environ.get(
-    "SECRET_KEY",
-    "django-insecure-sfgzi5f7zv7=+o7zzq6c4_*@7sdj9zgv_fwhuu3(tbw+$tgg2t"
-)
+SECRET_KEY = os.environ.get("SECRET_KEY")
 
 
 # SECURITY WARNING: don't run with debug turned on in production!
@@ -99,10 +96,10 @@ DATABASES = {
     'default': {
         'ENGINE': 'django.db.backends.postgresql',
         'NAME': 'postgres',
-        'USER': 'postgres.utahestzgdrjmsthjvds',
-        'PASSWORD': 'rkcpB4fm8x1jXfw0',
+        'USER': os.environ.get("DB_USER"),
+        'PASSWORD': os.environ.get("DB_PASSWORD"),
         'HOST': 'aws-1-us-west-2.pooler.supabase.com',
-        'PORT': '5432',
+        'PORT': '6543',
     }
 }
 
