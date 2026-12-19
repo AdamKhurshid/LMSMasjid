@@ -6,6 +6,7 @@
     "orientation": "portrait",
     "icon": "./assets/branding/icon.png",
     "userInterfaceStyle": "light",
+    "platforms": ["ios", "android", "web"],
     "ios": {
       "supportsTablet": true
     },
@@ -16,7 +17,8 @@
       }
     },
     "web": {
-      "favicon": "./assets/branding/icon.png"
+      "favicon": "./assets/branding/icon.png",
+      "bundler": "metro"
     },
     "experiments": {
       "baseUrl": "/LMSMasjid"
