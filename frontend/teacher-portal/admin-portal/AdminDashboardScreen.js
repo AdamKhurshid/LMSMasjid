@@ -96,7 +96,7 @@ export default function DashboardScreen({ navigation }) {
         const token = await AsyncStorage.getItem('authToken');
 
         const response = await axios.get(
-          'https://lmsmasjid-c69x.onrender.com/api/admin/classes/',
+          'https://lmsmasjid-backend.onrender.com/api/admin/classes/',
           {
             headers: {
               Authorization: `Bearer ${token}`,
@@ -120,7 +120,7 @@ useEffect(() => {
       const token = await AsyncStorage.getItem('authToken');
 
       const response = await axios.get(
-        'https://lmsmasjid-c69x.onrender.com/api/current_user/',
+        'https://lmsmasjid-backend.onrender.com/api/current_user/',
         {
           headers: {
             Authorization: `Bearer ${token}`,
@@ -139,7 +139,7 @@ useEffect(() => {
 
 
 useEffect(() => {
-  axios.get("https://lmsmasjid-c69x.onrender.com/api/announcements/", {
+  axios.get("https://lmsmasjid-backend.onrender.com/api/announcements/", {
   })
   .then(res => {
     setAnnouncements(res.data);

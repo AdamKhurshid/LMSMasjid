@@ -54,7 +54,7 @@ export default function useAdminLayout() {
       try {
         const token = await AsyncStorage.getItem('authToken');
         const response = await axios.get(
-          'https://lmsmasjid-c69x.onrender.com/api/current_user/',
+          'https://lmsmasjid-backend.onrender.com/api/current_user/',
           { headers: { Authorization: `Bearer ${token}` } },
         );
         setAdmin(response.data);

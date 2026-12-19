@@ -1,9 +1,6 @@
 import axios from 'axios';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
-//const BASE_URL = 'https://lmsmasjid-c69x.onrender.com/api/';
-// const BASE_URL = 'http://localhost:8000/api';
-
 const BASE_URL = process.env.EXPO_PUBLIC_BASE_URL;
 
 const api = axios.create({ baseURL: BASE_URL });
