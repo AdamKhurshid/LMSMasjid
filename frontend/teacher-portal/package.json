@@ -2,7 +2,7 @@
   "name": "lmsmasjid-frontend",
   "version": "1.0.0",
   "main": "index.js",
-  "homepage": "https://AbigDam.github.io/LMSMasjid",
+  "homepage": "https://adamkhurshid.github.io/LMSMasjid",
   "dependencies": {
     "@expo/metro-runtime": "~6.1.2",
     "@expo/vector-icons": "^15.0.2",
@@ -24,8 +24,8 @@
   },
   "scripts": {
     "start": "expo start",
-    "predeploy": "npx expo export --platform web --clear && touch dist/.nojekyll",
-    "deploy": "gh-pages -d dist -b gh-pages -f"
+    "predeploy": "npx expo export --platform web --clear",
+    "deploy": "node deploy.js"
   },
   "private": true,
   "devDependencies": {
