@@ -275,7 +275,7 @@ useEffect(() => {
             <View style={styles.coursesMainSection}>
               <View style={styles.hubSectionHeader}>
                 <View style={styles.sectionTitleIndicator} />
-                <Text style={styles.hubSectionTitleText}>Your Teaching Courses</Text>
+                <Text style={styles.hubSectionTitleText}>Al-Hidaya Courses</Text>
               </View>
 
               <View style={styles.largeCardGrid}>
