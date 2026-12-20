@@ -6,6 +6,7 @@ django-cors-headers==4.0.0
 gunicorn
 dj-database-url
 whitenoise
+python-dotenv
 
 psycopg2-binary==2.9.12
 PyJWT==2.13.0
