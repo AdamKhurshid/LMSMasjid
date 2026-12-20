@@ -4,6 +4,8 @@ from django.contrib.auth import get_user_model
 from .models import *
 from django.utils import timezone
 from datetime import timedelta
+from django.db import transaction
+from api.resolvePages import resolvePages
 
 User = get_user_model()
 
@@ -204,20 +206,59 @@ class BehaviorLogSerializer(serializers.ModelSerializer):
         fields = "__all__"
 
 class QuranRangeSerializer(serializers.Serializer):
+    input_type = serializers.ChoiceField(choices=["ayah", "page"])
     passed = serializers.BooleanField(required=False)
-    log_type = serializers.IntegerField(required=False) # 0 - "Reading Log"   1 - "Memorization Log"   2 - "Review Log"
+    log_type = serializers.IntegerField(required=False)  # 0 - Reading, 1 - Memorization, 2 - Review
 
-    surah = serializers.IntegerField()
-    ayah_init = serializers.IntegerField()
-    ayah_final = serializers.IntegerField()
-    
+    # Ayah input — required only when input_type == "ayah" (enforced in validate())
+    surah = serializers.IntegerField(required=False)
+    ayah_init = serializers.IntegerField(required=False)
+    ayah_final = serializers.IntegerField(required=False)
+
+    # Page input — required only when input_type == "page" (enforced in validate())
+    page_init = serializers.IntegerField(required=False)
+    page_final = serializers.IntegerField(required=False)
+
+    def validate(self, data):
+        input_type = data.get("input_type")
+
+        if input_type == "ayah":
+            missing = [f for f in ("surah", "ayah_init", "ayah_final") if data.get(f) is None]
+            if missing:
+                raise serializers.ValidationError(
+                    {field: "This field is required for ayah input." for field in missing}
+                )
+
+        elif input_type == "page":
+            errors = {}
+            page_init = data.get("page_init")
+            page_final = data.get("page_final")
+
+            if page_init is None:
+                errors["page_init"] = "This field is required for page input."
+            elif not (1 <= page_init <= 604):
+                errors["page_init"] = "Must be an integer between 1 and 604."
+
+            if page_final is None:
+                errors["page_final"] = "This field is required for page input."
+            elif not (1 <= page_final <= 604):
+                errors["page_final"] = "Must be an integer between 1 and 604."
+
+            if page_init is not None and page_final is not None and page_final < page_init:
+                errors["page_final"] = "Must be greater than or equal to page_init."
+
+            if errors:
+                raise serializers.ValidationError(errors)
+
+        return data
+
 
 class CreateLogSerializer(serializers.Serializer):
-    
+
     student_id = serializers.IntegerField()
     class_id = serializers.IntegerField()
     behavior = serializers.IntegerField(min_value=1, max_value=5, default=5)
-    attendance = serializers.IntegerField(min_value=0, max_value=2, default=0) #0 - Present   1-Absent    2- Excused Absence
+    attendance = serializers.IntegerField(min_value=0, max_value=2, default=0)  # 0 - Present   1-Absent    2- Excused Absence
     comments = serializers.CharField(required=False, allow_blank=True, default="")
     date = serializers.DateField(default=datetime.date.today)
     ranges = QuranRangeSerializer(many=True)
@@ -228,24 +269,49 @@ class CreateLogSerializer(serializers.Serializer):
         student = User.objects.get(id=validated_data["student_id"])
         classroom = Class.objects.get(class_id=validated_data["class_id"])
 
-        log = Log.objects.create(
-            student=student,
-            logged_by=classroom,
-            comments=validated_data.get("comments", ""),
-            date=validated_data["date"],
-            behavior=validated_data.get("behavior", None),
-            attendance=validated_data.get("attendance", 0),
-        )
-
-        for range_data in ranges_data:
-            QuranRange.objects.create(
-                log=log,
-                passed=range_data.get("passed", None),
-                log_type=range_data.get("log_type", None),
-                surah=range_data["surah"],
-                ayah_init=range_data["ayah_init"],
-                ayah_final=range_data["ayah_final"],
+        # Atomic so a resolve_pages() failure (or any range-creation failure)
+        # rolls back the Log too — never leaves a Log with only some of its
+        # ranges saved.
+        with transaction.atomic():
+            log = Log.objects.create(
+                student=student,
+                logged_by=classroom,
+                comments=validated_data.get("comments", ""),
+                date=validated_data["date"],
+                behavior=validated_data.get("behavior", None),
+                attendance=validated_data.get("attendance", 0),
             )
+
+            for range_data in ranges_data:
+                passed = range_data.get("passed", None)
+                log_type = range_data.get("log_type", None)
+
+                if range_data["input_type"] == "ayah":
+                    QuranRange.objects.create(
+                        log=log,
+                        passed=passed,
+                        log_type=log_type,
+                        surah=range_data["surah"],
+                        ayah_init=range_data["ayah_init"],
+                        ayah_final=range_data["ayah_final"],
+                    )
+                else:  # "page"
+                    # Serializer-level validation already guarantees 1-604
+                    # and page_final >= page_init, so resolve_pages() here
+                    # is only ever called with an in-range, valid input.
+                    resolved_ranges = resolvePages.pagesToSurah(
+                        range_data["page_init"],
+                        range_data["page_final"],
+                    )
+                    for resolved in resolved_ranges:
+                        QuranRange.objects.create(
+                            log=log,
+                            passed=passed,
+                            log_type=log_type,
+                            surah=resolved["surah"],
+                            ayah_init=resolved["ayah_init"],
+                            ayah_final=resolved["ayah_final"],
+                        )
         return log
     
       

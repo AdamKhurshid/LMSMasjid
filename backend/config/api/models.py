@@ -63,8 +63,6 @@ class QuranRange(models.Model):
     surah = models.PositiveSmallIntegerField()
     ayah_init = models.PositiveSmallIntegerField()
     ayah_final = models.PositiveSmallIntegerField()
-    
-
 
 class Behavior_Log(models.Model):
     student = models.ForeignKey(User, on_delete=models.CASCADE, related_name="behavior_log")

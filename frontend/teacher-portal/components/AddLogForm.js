@@ -141,6 +141,9 @@ export function AddLogForm({ onSubmit, initialData, skipAttendanceStep = false }
   const [selectedSurah, setSelectedSurah] = useState(initialSurahObj);
   const [ayahStart, setAyahStart]         = useState(initialData?.ayahStart ?? null);
   const [ayahEnd, setAyahEnd]             = useState(initialData?.ayahEnd ?? null);
+  const [inputType, setInputType]         = useState('ayah');
+  const [pageStart, setPageStart]         = useState('');
+  const [pageEnd, setPageEnd]             = useState('');
   const [readingType, setReadingType]     = useState(initialData?.type ?? 'Memorization');
   const [selectedGrade, setGrade]         = useState(initialData?.grade ?? 'pass');
   const [behavior, setBehavior]           = useState(initialData?.behavior ?? 5);
@@ -164,27 +167,48 @@ export function AddLogForm({ onSubmit, initialData, skipAttendanceStep = false }
   const canStep2 = ranges.length > 0;
 
 
-  const canAddRange = selectedSurah !== null && ayahStart !== null && ayahEnd !== null;
+  const canAddRangeAyah = selectedSurah !== null && ayahStart !== null && ayahEnd !== null;
+
+  const isValidPageNumber = (val) => {
+    if (val === '' || val === null || val === undefined) return false;
+    const n = Number(val);
+    return Number.isInteger(n) && n >= 1 && n <= 604;
+  };
+  const canAddRangePage =
+    isValidPageNumber(pageStart) && isValidPageNumber(pageEnd) && Number(pageEnd) >= Number(pageStart);
+
+  const canAddRange = inputType === 'ayah' ? canAddRangeAyah : canAddRangePage;
 
   const handleAddRange = () => {
     if (!canAddRange) return;
 
-    setRanges(prev => [
-      {
-        log_type: readingType === 'Memorization' ? 1 : 2,
-        passed: selectedGrade === 'pass',
-        surah: selectedSurah?.number,
-        surahName: selectedSurah?.name,
-        ayah_init: ayahStart,
-        ayah_final: ayahEnd,
-      },
-      ...prev,
-    ]);
+    const newRange =
+      inputType === 'ayah'
+        ? {
+            input_type: 'ayah',
+            log_type: readingType === 'Memorization' ? 1 : 2,
+            passed: selectedGrade === 'pass',
+            surah: selectedSurah?.number,
+            surahName: selectedSurah?.name,
+            ayah_init: ayahStart,
+            ayah_final: ayahEnd,
+          }
+        : {
+            input_type: 'page',
+            log_type: readingType === 'Memorization' ? 1 : 2,
+            passed: selectedGrade === 'pass',
+            page_init: Number(pageStart),
+            page_final: Number(pageEnd),
+          };
+
+    setRanges(prev => [newRange, ...prev]);
 
     // Clear the inputs so the sub-section is ready for another range.
     setSelectedSurah(null);
     setAyahStart(null);
     setAyahEnd(null);
+    setPageStart('');
+    setPageEnd('');
     setReadingType('Memorization');
     setGrade('pass');
   };
@@ -215,6 +239,7 @@ export function AddLogForm({ onSubmit, initialData, skipAttendanceStep = false }
 
     // Reset to defaults after submission.
     setSelectedSurah(null); setAyahStart(null); setAyahEnd(null);
+    setInputType('ayah'); setPageStart(''); setPageEnd('');
     setReadingType('Memorization'); setBehavior(5);
     setAttendance('Present'); setGrade('pass');
     setAssignments(''); setCurrentStep(1);
@@ -281,7 +306,9 @@ export function AddLogForm({ onSubmit, initialData, skipAttendanceStep = false }
                 >
                   <View style={{ flex: 1 }}>
                     <Text style={[s.rangeCardTitle, { color: theme.text }]}>
-                      {range.surahName ?? `Surah ${range.surah}`} · {range.ayah_init}-{range.ayah_final}
+                      {range.input_type === 'page'
+                        ? `Page ${range.page_init}-${range.page_final}`
+                        : `${range.surahName ?? `Surah ${range.surah}`} · ${range.ayah_init}-${range.ayah_final}`}
                     </Text>
                     <Text style={[s.rangeCardSubtitle, { color: colors.textMuted }]}>
                       {range.log_type === 1 ? 'Memorization' : 'Review'} · {range.passed ? 'Pass ✓' : 'Fail ✗'}
@@ -301,45 +328,84 @@ export function AddLogForm({ onSubmit, initialData, skipAttendanceStep = false }
 
           {/* ── New range entry sub-section ── */}
           <View style={[s.rangeFormBox, { borderColor: colors.border }]}>
-            <SectionLabel text="Surah" />
-            <TouchableOpacity
-              style={[s.picker, { backgroundColor: theme.backgroundElement, borderColor: colors.border }]}
-              onPress={() => setSurahModalVisible(true)}
-            >
-              <Text style={{ color: selectedSurah ? theme.text : colors.textMuted, fontSize: 15 }}>
-                {selectedSurah ? `${selectedSurah.number}. ${selectedSurah.name}` : 'Select Surah'}
-              </Text>
-              <Text style={{ color: colors.textMuted }}>›</Text>
-            </TouchableOpacity>
+            <SectionLabel text="Log By" />
+            <SegmentControl
+              options={[{ label: 'Ayah', value: 'ayah' }, { label: 'Page', value: 'page' }]}
+              value={inputType}
+              onChange={setInputType}
+              theme={theme}
+            />
 
-            <View style={s.row}>
-              <View style={{ flex: 1 }}>
-                <SectionLabel text="Ayah Start" />
+            {inputType === 'ayah' ? (
+              <>
+                <SectionLabel text="Surah" />
                 <TouchableOpacity
-                  style={[s.picker, { backgroundColor: theme.backgroundElement, borderColor: colors.border }, !selectedSurah && s.pickerDisabled]}
-                  onPress={() => selectedSurah && setStartAyahModalVisible(true)}
-                  disabled={!selectedSurah}
+                  style={[s.picker, { backgroundColor: theme.backgroundElement, borderColor: colors.border }]}
+                  onPress={() => setSurahModalVisible(true)}
                 >
-                  <Text style={{ color: ayahStart ? theme.text : colors.textMuted, fontSize: 15 }}>
-                    {ayahStart ?? 'Select'}
+                  <Text style={{ color: selectedSurah ? theme.text : colors.textMuted, fontSize: 15 }}>
+                    {selectedSurah ? `${selectedSurah.number}. ${selectedSurah.name}` : 'Select Surah'}
                   </Text>
                   <Text style={{ color: colors.textMuted }}>›</Text>
                 </TouchableOpacity>
+
+                <View style={s.row}>
+                  <View style={{ flex: 1 }}>
+                    <SectionLabel text="Ayah Start" />
+                    <TouchableOpacity
+                      style={[s.picker, { backgroundColor: theme.backgroundElement, borderColor: colors.border }, !selectedSurah && s.pickerDisabled]}
+                      onPress={() => selectedSurah && setStartAyahModalVisible(true)}
+                      disabled={!selectedSurah}
+                    >
+                      <Text style={{ color: ayahStart ? theme.text : colors.textMuted, fontSize: 15 }}>
+                        {ayahStart ?? 'Select'}
+                      </Text>
+                      <Text style={{ color: colors.textMuted }}>›</Text>
+                    </TouchableOpacity>
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <SectionLabel text="Ayah End" />
+                    <TouchableOpacity
+                      style={[s.picker, { backgroundColor: theme.backgroundElement, borderColor: colors.border }, !ayahStart && s.pickerDisabled]}
+                      onPress={() => ayahStart && setEndAyahModalVisible(true)}
+                      disabled={!ayahStart}
+                    >
+                      <Text style={{ color: ayahEnd ? theme.text : colors.textMuted, fontSize: 15 }}>
+                        {ayahEnd ?? 'Select'}
+                      </Text>
+                      <Text style={{ color: colors.textMuted }}>›</Text>
+                    </TouchableOpacity>
+                  </View>
+                </View>
+              </>
+            ) : (
+              <View style={s.row}>
+                <View style={{ flex: 1 }}>
+                  <SectionLabel text="Starting Page" />
+                  <TextInput
+                    style={[s.pageInput, { backgroundColor: theme.backgroundElement, color: theme.text, borderColor: colors.border }]}
+                    placeholder="1–604"
+                    placeholderTextColor={colors.textMuted}
+                    keyboardType="number-pad"
+                    maxLength={3}
+                    value={pageStart}
+                    onChangeText={(t) => setPageStart(t.replace(/[^0-9]/g, ''))}
+                  />
+                </View>
+                <View style={{ flex: 1 }}>
+                  <SectionLabel text="Ending Page" />
+                  <TextInput
+                    style={[s.pageInput, { backgroundColor: theme.backgroundElement, color: theme.text, borderColor: colors.border }]}
+                    placeholder="1–604"
+                    placeholderTextColor={colors.textMuted}
+                    keyboardType="number-pad"
+                    maxLength={3}
+                    value={pageEnd}
+                    onChangeText={(t) => setPageEnd(t.replace(/[^0-9]/g, ''))}
+                  />
+                </View>
               </View>
-              <View style={{ flex: 1 }}>
-                <SectionLabel text="Ayah End" />
-                <TouchableOpacity
-                  style={[s.picker, { backgroundColor: theme.backgroundElement, borderColor: colors.border }, !ayahStart && s.pickerDisabled]}
-                  onPress={() => ayahStart && setEndAyahModalVisible(true)}
-                  disabled={!ayahStart}
-                >
-                  <Text style={{ color: ayahEnd ? theme.text : colors.textMuted, fontSize: 15 }}>
-                    {ayahEnd ?? 'Select'}
-                  </Text>
-                  <Text style={{ color: colors.textMuted }}>›</Text>
-                </TouchableOpacity>
-              </View>
-            </View>
+            )}
 
             <SectionLabel text="Session Type" />
             <SegmentControl
@@ -486,6 +552,14 @@ const s = StyleSheet.create({
   },
   pickerDisabled: { opacity: 0.4 },
   row: { flexDirection: 'row', gap: spacing.md },
+
+  // Page-mode text inputs — same visual weight as the picker boxes above
+  pageInput: {
+    padding: spacing.lg,
+    borderRadius: radii.lg,
+    borderWidth: 1,
+    fontSize: 15,
+  },
 
   // Multi-range: bordered sub-section for entering a new range
   rangeFormBox: {

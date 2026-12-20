@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Modal,
   Pressable,
@@ -207,18 +207,18 @@ export default function AddLogScreen({ navigation, route }) {
 
   const selectedStudent = student
 
+  const fetchLogs = useCallback(async () => {
+    try {
+      const response = await api.get(`/get_logs/?class_id=${course.id}`);
+      setAllLogs(response.data);
+    } catch (error) {
+      console.error(error);
+    }
+  }, [course.id]);
+
   useEffect(() => {
-      async function loadLogs() {
-          try {
-              const token = await AsyncStorage.getItem('authToken');
-              const response = await api.get(`/get_logs/?class_id=${course.id}`);
-              setAllLogs(response.data);
-          } catch (error) {
-              console.error(error);
-          }
-      }
-      loadLogs();
-  }, []);
+    fetchLogs();
+  }, [fetchLogs]);
 
   function handleSelectStudent(id) {
     setSelectedId(id);
@@ -254,18 +254,15 @@ async function handleAddLog(newLog) {
     console.error('Failed to create log', await response.text());
     return;
   }
-  const { id } = await response.json();
 
-  // CHANGED: match GetLogsView's own shape exactly instead of spreading the
-  // raw form fields (which no longer match the new model at all).
-  const entry = payload.attendance !== 0
-    ? { id, date: TODAY, attendance: payload.attendance }
-    : { id, date: TODAY, behavior: newLog.behavior, comments: payload.comments, ranges: newLog.ranges ?? [] };
+  // Re-fetch from the backend instead of hand-building the new entry from
+  // `newLog.ranges` — that raw, just-submitted data never has a `surah` for
+  // page-based ranges (the page→surah/ayah conversion only happens
+  // server-side), which is exactly what was causing "Surah undefined" for
+  // page logs. Re-fetching guarantees local state always matches what the
+  // backend actually stored, for both ayah- and page-based ranges.
+  await fetchLogs();
 
-  setAllLogs(prev => ({
-    ...prev,
-    [selectedId]: [entry, ...(prev[selectedId] ?? [])],
-  }));
   setIsEditing(false);
   setViewingHistory(false);
   setAddingLog(false);
