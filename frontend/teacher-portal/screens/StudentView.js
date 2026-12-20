@@ -668,7 +668,14 @@ async function handleAddLog(newLog) {
               showsVerticalScrollIndicator={false}
               contentContainerStyle={{ paddingBottom: spacing.xl }}
             >
-              <ReportGenerator studentId={selectedId} logs={studentLogs} classroomId={course.id} apiBaseUrl = "https://lmsmasjid-backend.onrender.com"/>
+              <ReportGenerator
+                studentId={selectedId}
+                studentName={selectedStudent?.first_name
+                  ? `${selectedStudent.first_name} ${selectedStudent.last_name}`
+                  : selectedStudent?.name}
+                logs={studentLogs}
+                classroomId={course.id}
+              />
             </ScrollView>
           </View>
         </View>

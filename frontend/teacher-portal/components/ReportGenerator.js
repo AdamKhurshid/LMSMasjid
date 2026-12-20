@@ -7,20 +7,25 @@
 //
 // Props:
 //   studentId   {number}  — passed through to the saved ReportCard payload
-//   logs        {array}   — full LogEntry array from the parent screen
-//   classroomId {number}  — classroom//
+//   studentName {string}  — used for the downloaded file name
+//   logs        {array}   — the student's logs from GET /get_logs/
+//   classroomId {number}  — classroom
 // Two tabs:
-//   Trimester Report — scores still auto-compute from logs (teacher can
-//                      adjust), but report cards are now loaded with
-//                      GET /api/report-card/ and saved with
-//                      POST /api/report-card/ instead of local mock state.
-//   Custom Range     — date-filtered stats summary, computed entirely from
-//                      the logs already on hand — no backend call needed.
+//   Trimester Report — scores auto-compute from logs inside the trimester
+//                      start/end dates (teacher can adjust). Saving POSTs to
+//                      /report-card/ and then downloads the .docx from
+//                      /report-card/<id>/docx/. Past cards can be re-downloaded.
+//   Custom Range     — date-filtered stats summary computed locally, plus a
+//                      .docx from /report/custom/docx/.
+// Both .docx files include a Progress section (surah + page ranges
+// memorized/reviewed), built on the backend with resolvePages.
 // -----------------------------------------------------------------------------
 
 import { useEffect, useMemo, useState } from 'react';
 import {
+  Linking,
   Modal,
+  Platform,
   ScrollView,
   StyleSheet,
   Text,
@@ -29,7 +34,9 @@ import {
   View,
 } from 'react-native';
 
+import api from '../api.js';
 import { colors, fonts, radii, shadow, spacing } from '../constants/theme';
+import { quranSurahs } from '../data/quran';
 
 // ---------------------------------------------------------------------------
 // Theme shim — maps the old theme.backgroundElement / theme.background / theme.text
@@ -56,37 +63,16 @@ const ext = {
 const AYAHS_PER_PAGE = 15;
 
 // ---------------------------------------------------------------------------
-// Backend helpers
-// TODO: point this at your real API host, or swap these for your existing
-// api client (axios instance / fetch wrapper with auth headers) if the
-// project already has one.
+// Backend helpers — use the shared axios client (api.js) so requests go to
+// EXPO_PUBLIC_BASE_URL with the teacher's auth token attached.
 // ---------------------------------------------------------------------------
+
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 function normalizeList(data) {
   if (Array.isArray(data)) return data;
   if (data && Array.isArray(data.results)) return data.results; // DRF-style pagination
   return [];
-}
-
-// Reads the response as text first instead of calling res.json() directly.
-// If the body isn't valid JSON (an HTML 404/500 page, an empty 204, the
-// wrong host entirely, etc.) this throws a message that actually says what
-// came back, instead of "JSON.parse: unexpected character at line 1 column 1".
-async function parseJsonResponse(res) {
-  const text = await res.text();
-  let data = null;
-  if (text) {
-    try {
-      data = JSON.parse(text);
-    } catch {
-      const snippet = text.slice(0, 500).replace(/\s+/g, ' ').trim();
-      throw new Error(
-        `Server returned ${res.status} ${res.statusText || ''} and a non-JSON body` +
-        (snippet ? `: "${snippet}${text.length > 500 ? '…' : ''}"` : ' (empty).')
-      );
-    }
-  }
-  return { ok: res.ok, status: res.status, data };
 }
 
 function firstErrorMessage(data, fallback) {
@@ -98,32 +84,76 @@ function firstErrorMessage(data, fallback) {
   return fallback;
 }
 
-async function fetchReportCards(baseUrl, studentId) {
-  const res = await fetch(`${baseUrl}/report-card/?student=${studentId}`, {
-    // TODO: attach an Authorization header here if your API requires one
-  });
-  const { ok, status, data } = await parseJsonResponse(res);
-  if (!ok) {
-    throw new Error(firstErrorMessage(data, `Could not load past report cards (status ${status}).`));
+// Error bodies of blob requests arrive as a Blob, so read them back as JSON.
+async function axiosErrorMessage(e, fallback) {
+  let data = e?.response?.data;
+  if (typeof Blob !== 'undefined' && data instanceof Blob) {
+    try { data = JSON.parse(await data.text()); } catch { data = null; }
   }
-  return normalizeList(data).sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
+  const status = e?.response?.status;
+  return firstErrorMessage(data, status ? `${fallback} (status ${status}).` : `${fallback}.`);
 }
 
-async function createReportCard(baseUrl, payload) {
-  const res = await fetch(`${baseUrl}/report-card/`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  const { ok, status, data } = await parseJsonResponse(res);
-
-  
-  if (!ok) {
-    throw new Error(firstErrorMessage(data, `Failed to save report card (status ${status}).`));
+async function fetchReportCards(studentId) {
+  try {
+    const { data } = await api.get('/report-card/', { params: { student: studentId } });
+    return normalizeList(data).sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
+  } catch (e) {
+    throw new Error(await axiosErrorMessage(e, 'Could not load past report cards'));
   }
-  // The backend only returns the new id (matching CreateLogView's
-  // convention), so build the full record locally from what we just sent.
-  return { id: data && data.id, ...payload };
+}
+
+async function createReportCard(payload) {
+  try {
+    const { data } = await api.post('/report-card/', payload);
+    // The backend only returns the new id (matching CreateLogView's
+    // convention), so build the full record locally from what we just sent.
+    return { id: data && data.id, ...payload };
+  } catch (e) {
+    throw new Error(await axiosErrorMessage(e, 'Failed to save report card'));
+  }
+}
+
+function filenameFromHeaders(headers, fallback) {
+  const disposition = headers?.['content-disposition'] || '';
+  const match = /filename="?([^";]+)"?/i.exec(disposition);
+  return match ? match[1] : fallback;
+}
+
+// Downloads a .docx generated by the backend. On web the file is fetched as
+// a blob and saved through a temporary <a download>; on iOS/Android the URL
+// is handed to the system browser, which downloads/opens the document.
+async function downloadDocx(path, params, fallbackName) {
+  if (Platform.OS === 'web') {
+    let res;
+    try {
+      res = await api.get(path, { params, responseType: 'blob' });
+    } catch (e) {
+      throw new Error(await axiosErrorMessage(e, 'Could not generate the report'));
+    }
+    const url = URL.createObjectURL(res.data);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filenameFromHeaders(res.headers, fallbackName);
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    return;
+  }
+  const query = Object.entries(params || {})
+    .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`)
+    .join('&');
+  await Linking.openURL(`${api.defaults.baseURL}${path}${query ? `?${query}` : ''}`);
+}
+
+function downloadReportCard(report, studentName) {
+  const who = studentName ? `${studentName} - ` : '';
+  return downloadDocx(
+    `/report-card/${report.id}/docx/`,
+    null,
+    `${who}Trimester ${report.trimester} Report (${report.date}).docx`,
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -131,67 +161,84 @@ async function createReportCard(baseUrl, payload) {
 // ---------------------------------------------------------------------------
 function clamp(val, min, max) { return Math.min(max, Math.max(min, val)); }
 
+// Logs come from GET /get_logs/: present logs carry a `ranges` array
+// ({ surah, ayah_init, ayah_final, passed, log_type }), absent logs carry
+// `attendance` (1 = absent, 2 = excused).
+const isAbsent = l => l.attendance === 1 || l.attendance === 2;
 
+function surahName(number) {
+  return quranSurahs.find(sr => sr.number === number)?.name ?? `Surah ${number}`;
+}
 
-
+function filterByDate(logs, from, to) {
+  return logs.filter(l => (!from || l.date >= from) && (!to || l.date <= to));
+}
 
 function computeScores(logs) {
-  const present = logs.filter(l => l.attendance !== 'Absent' && l.attendance !== 'Excused Absence' && l.attendance !== 1 && l.attendance !== 2);
+  const present = logs.filter(l => !isAbsent(l));
 
-  // Same-day cancel-out: an absent log doesn't count if there's a present log that day
+  // Attendance by day — an absent log doesn't count if there's a present log that day
   const presentDays = new Set(present.map(l => l.date));
-  const isRealAbsence = l =>
-    (l.attendance === 'Absent' || l.attendance === 'Excused Absence' || l.attendance === 1 || l.attendance === 2)
-    && !presentDays.has(l.date);
+  const absentDays  = new Set(logs.filter(l => isAbsent(l) && !presentDays.has(l.date)).map(l => l.date));
+  const totalDays   = presentDays.size + absentDays.size;
 
-  const logsForAttendance = logs.filter(l => present.includes(l) || isRealAbsence(l));
-  const total = logsForAttendance.length;
+  const ranges  = present.flatMap(l => l.ranges ?? []);
+  const memRanges = ranges.filter(r => r.log_type === 'memorization');
+  const revRanges = ranges.filter(r => r.log_type === 'review');
+  const withBehavior = present.filter(l => l.behavior != null);
 
-  const memLogs = present.filter(l => l.type === 'memorization');
-  const revLogs = present.filter(l => l.type === 'review');
-  const attendance_score = total > 0
-    ? clamp(Math.round((present.length / total) * 5), 1, 5) : 1;
-  const behavior_score = present.length > 0
-    ? clamp(Math.round(present.reduce((a, l) => a + l.behavior, 0) / present.length), 1, 5) : 1;
-  const memorization_score = memLogs.length > 0
-    ? clamp(Math.round((memLogs.filter(l => l.grade === 'pass').length / memLogs.length) * 5), 1, 5) : 1;
-  const review_score = revLogs.length > 0
-    ? clamp(Math.round((revLogs.filter(l => l.grade === 'pass').length / revLogs.length) * 5), 1, 5) : 1;
+  const attendance_score = totalDays > 0
+    ? clamp(Math.round((presentDays.size / totalDays) * 5), 1, 5) : 1;
+  const behavior_score = withBehavior.length > 0
+    ? clamp(Math.round(withBehavior.reduce((a, l) => a + l.behavior, 0) / withBehavior.length), 1, 5) : 1;
+  const memorization_score = memRanges.length > 0
+    ? clamp(Math.round((memRanges.filter(r => r.passed === true).length / memRanges.length) * 5), 1, 5) : 1;
+  const review_score = revRanges.length > 0
+    ? clamp(Math.round((revRanges.filter(r => r.passed === true).length / revRanges.length) * 5), 1, 5) : 1;
   const reading_score = clamp(Math.round((memorization_score + review_score) / 2), 1, 5);
   return { behavior_score, reading_score, review_score, memorization_score, attendance_score };
 }
 
 
 function computeStats(logs) {
-  const present     = logs.filter(l => l.attendance !== 1 && l.attendance !== 2);
+  const present     = logs.filter(l => !isAbsent(l));
 
-  // 2nd change: an absent log doesn't count if there's a present log on the same day
+  // An absent log doesn't count if there's a present log on the same day
   const presentDays = new Set(present.map(l => l.date));
-  const absent_days = logs.filter(l =>
-    (l.attendance === 1 || l.attendance === 2) && !presentDays.has(l.date)
-  ).length;
+  const absent_days = new Set(
+    logs.filter(l => isAbsent(l) && !presentDays.has(l.date)).map(l => l.date)
+  ).size;
 
+  // Matches the .docx Progress section: only passed ranges count as
+  // memorized / reviewed. The surah breakdown shows everything logged.
   let total_ayahs_memorized = 0;
   let total_ayahs_reviewed  = 0;
+  const memDays = new Set();
+  const revDays = new Set();
   const surahMap = {};
 
   for (const log of present) {
-    if (log.ayahStart != null && log.ayahEnd != null && log.surahName) {
-      const ayahs = log.ayahEnd - log.ayahStart + 1;
-      if (log.type === 'memorization') total_ayahs_memorized += ayahs;
-      else if (log.type === 'review')  total_ayahs_reviewed  += ayahs;
-      if (!surahMap[log.surahName]) {
-        surahMap[log.surahName] = { surahName: log.surahName, surah: log.surah ?? 0, ayahs: 0, sessions: 0 };
+    for (const r of log.ranges ?? []) {
+      const ayahs = Math.abs(r.ayah_final - r.ayah_init) + 1;
+      if (r.log_type === 'memorization') {
+        memDays.add(log.date);
+        if (r.passed === true) total_ayahs_memorized += ayahs;
+      } else if (r.log_type === 'review') {
+        revDays.add(log.date);
+        if (r.passed === true) total_ayahs_reviewed += ayahs;
       }
-      surahMap[log.surahName].ayahs    += ayahs;
-      surahMap[log.surahName].sessions += 1;
+      if (!surahMap[r.surah]) {
+        surahMap[r.surah] = { surahName: surahName(r.surah), surah: r.surah, ayahs: 0, sessions: 0 };
+      }
+      surahMap[r.surah].ayahs    += ayahs;
+      surahMap[r.surah].sessions += 1;
     }
   }
 
-  // 1st change: sessions = unique days, not log count
-  const total_sessions        = new Set(present.map(l => l.date)).size;
-  const memorization_sessions = new Set(present.filter(l => l.type === 'memorization').map(l => l.date)).size;
-  const review_sessions       = new Set(present.filter(l => l.type === 'review').map(l => l.date)).size;
+  // Sessions = unique days, not log count
+  const total_sessions        = presentDays.size;
+  const memorization_sessions = memDays.size;
+  const review_sessions       = revDays.size;
 
   return {
     total_ayahs_memorized,
@@ -288,7 +335,22 @@ const segmentShadow = {
 // ---------------------------------------------------------------------------
 // Report card detail modal
 // ---------------------------------------------------------------------------
-function ReportCardModal({ report, onClose }) {
+function ReportCardModal({ report, studentName, onClose }) {
+  const [isDownloading, setIsDownloading] = useState(false);
+  const [error,         setError]         = useState(null);
+
+  async function handleDownload() {
+    setError(null);
+    setIsDownloading(true);
+    try {
+      await downloadReportCard(report, studentName);
+    } catch (e) {
+      setError(e.message || 'Could not download the report card.');
+    } finally {
+      setIsDownloading(false);
+    }
+  }
+
   const scoreFields = [
     { label: 'Behavior',     key: 'behavior_score' },
     { label: 'Reading',      key: 'reading_score' },
@@ -326,6 +388,30 @@ function ReportCardModal({ report, onClose }) {
                 <ProgressBar value={report[key]} />
               </View>
             ))}
+
+            {report.start_date && report.end_date ? (
+              <Text style={s.helperText}>Period: {report.start_date}  →  {report.end_date}</Text>
+            ) : null}
+            {report.comments ? (
+              <View>
+                <SectionLabel text="Comments" />
+                <Text style={s.commentsText}>{report.comments}</Text>
+              </View>
+            ) : null}
+
+            {error && (
+              <View style={[s.errorBox, { backgroundColor: ext.redLight }]}>
+                <Text style={[s.errorText, { color: ext.red }]}>{error}</Text>
+              </View>
+            )}
+
+            <TouchableOpacity
+              style={[s.submitBtn, isDownloading && s.submitBtnDisabled]}
+              onPress={handleDownload}
+              disabled={isDownloading}
+            >
+              <Text style={s.submitBtnText}>{isDownloading ? 'Preparing…' : 'Download Report (.docx)'}</Text>
+            </TouchableOpacity>
           </ScrollView>
         </View>
       </View>
@@ -336,17 +422,27 @@ function ReportCardModal({ report, onClose }) {
 // ---------------------------------------------------------------------------
 // Trimester tab
 // ---------------------------------------------------------------------------
-function TrimesterTab({ studentId, logs, classroomId, apiBaseUrl }) {
-  const baseUrl = apiBaseUrl;
+function TrimesterTab({ studentId, studentName, logs, classroomId }) {
   const today = new Date().toISOString().split('T')[0];
 
   const [trimester,  setTrimester]  = useState(1);
   const [reportDate, setReportDate] = useState(today);
+  const [startDate,  setStartDate]  = useState('');
+  const [endDate,    setEndDate]    = useState(today);
+  const [comments,   setComments]   = useState('');
   const [isSaving,   setIsSaving]   = useState(false);
   const [error,      setError]      = useState(null);
 
-  const auto  = useMemo(() => computeScores(logs), [logs]);
-  const stats = useMemo(() => computeStats(logs),  [logs]);
+  // Scores and stats only use logs inside the trimester window once both
+  // dates are valid; until then, all logs are used.
+  const windowValid  = DATE_RE.test(startDate) && DATE_RE.test(endDate) && startDate <= endDate;
+  const trimesterLogs = useMemo(
+    () => (windowValid ? filterByDate(logs, startDate, endDate) : logs),
+    [logs, windowValid, startDate, endDate],
+  );
+
+  const auto  = useMemo(() => computeScores(trimesterLogs), [trimesterLogs]);
+  const stats = useMemo(() => computeStats(trimesterLogs),  [trimesterLogs]);
 
   const [behaviorScore,     setBehaviorScore]    = useState(auto.behavior_score);
   const [readingScore,      setReadingScore]      = useState(auto.reading_score);
@@ -367,7 +463,7 @@ function TrimesterTab({ studentId, logs, classroomId, apiBaseUrl }) {
       setIsLoadingReports(true);
       setLoadError(null);
       try {
-        const reports = await fetchReportCards(baseUrl, studentId);
+        const reports = await fetchReportCards(studentId);
         if (!cancelled) setSavedReports(reports);
       } catch (e) {
         if (!cancelled) setLoadError(e.message || 'Could not load past report cards.');
@@ -378,7 +474,11 @@ function TrimesterTab({ studentId, logs, classroomId, apiBaseUrl }) {
 
     if (studentId != null) loadReportCards();
     return () => { cancelled = true; };
-  }, [studentId, baseUrl]);
+  }, [studentId]);
+
+  // Re-derive the suggested scores whenever the trimester window (and so the
+  // set of logs) changes. Teachers can still adjust them afterwards.
+  useEffect(() => { refill(); }, [auto]);
 
   function refill() {
     // TODO: replace with GET /api/report-card/generate/?student=<id>&trimester=<n>
@@ -395,6 +495,13 @@ function TrimesterTab({ studentId, logs, classroomId, apiBaseUrl }) {
 
   async function handleSave() {
     setError(null);
+    if (!DATE_RE.test(reportDate)) { setError('Report date must be in YYYY-MM-DD format.'); return; }
+    if (!DATE_RE.test(startDate) || !DATE_RE.test(endDate)) {
+      setError('Please enter the trimester start and end dates (YYYY-MM-DD).');
+      return;
+    }
+    if (startDate > endDate) { setError('Trimester start date must be before the end date.'); return; }
+
     setIsSaving(true);
 
     const payload = {
@@ -406,16 +513,29 @@ function TrimesterTab({ studentId, logs, classroomId, apiBaseUrl }) {
       attendance_score: attendanceScore,
       trimester,
       date: reportDate,
+      comments: comments.trim(),
+      start_date: startDate,
+      end_date: endDate,
     };
     // Only sent if the parent screen has them on hand — otherwise the backend
     // is expected to derive these from the authenticated request.
     if (classroomId != null) payload.classroom = classroomId;
 
+    let saved;
     try {
-      const saved = await createReportCard(baseUrl, payload);
+      saved = await createReportCard(payload);
       setSavedReports(prev => [saved, ...prev]);
     } catch (e) {
       setError(e.message || 'Something went wrong while saving the report card.');
+      setIsSaving(false);
+      return;
+    }
+
+    try {
+      await downloadReportCard(saved, studentName);
+    } catch (e) {
+      setError(`Report card saved, but the download failed: ${e.message || 'unknown error'}. ` +
+               'Open it from Past Report Cards to try again.');
     } finally {
       setIsSaving(false);
     }
@@ -494,6 +614,27 @@ function TrimesterTab({ studentId, logs, classroomId, apiBaseUrl }) {
         maxLength={10}
       />
 
+      <SectionLabel text="Trimester Start Date" />
+      <TextInput
+        style={s.dateInput}
+        value={startDate}
+        onChangeText={setStartDate}
+        placeholder="YYYY-MM-DD"
+        placeholderTextColor={colors.placeholder}
+        keyboardType="numeric"
+        maxLength={10}
+      />
+      <SectionLabel text="Trimester End Date" />
+      <TextInput
+        style={s.dateInput}
+        value={endDate}
+        onChangeText={setEndDate}
+        placeholder="YYYY-MM-DD"
+        placeholderTextColor={colors.placeholder}
+        keyboardType="numeric"
+        maxLength={10}
+      />
+
       <SectionLabel text="Scores  (1 – 5)  — tap to adjust" />
       <View style={s.scoresCard}>
         {scores.map(({ label, value, setter }) => (
@@ -526,6 +667,17 @@ function TrimesterTab({ studentId, logs, classroomId, apiBaseUrl }) {
         </View>
       )}
 
+      <SectionLabel text="Comments" />
+      <TextInput
+        style={[s.dateInput, s.commentsInput]}
+        value={comments}
+        onChangeText={setComments}
+        placeholder="Teacher comments for this trimester"
+        placeholderTextColor={colors.placeholder}
+        multiline
+        maxLength={1000}
+      />
+
       {error && (
         <View style={[s.errorBox, { backgroundColor: ext.redLight }]}>
           <Text style={[s.errorText, { color: ext.red }]}>{error}</Text>
@@ -537,11 +689,15 @@ function TrimesterTab({ studentId, logs, classroomId, apiBaseUrl }) {
         onPress={handleSave}
         disabled={isSaving}
       >
-        <Text style={s.submitBtnText}>{isSaving ? 'Saving…' : 'Save Report Card'}</Text>
+        <Text style={s.submitBtnText}>{isSaving ? 'Saving…' : 'Save & Download Report Card'}</Text>
       </TouchableOpacity>
 
       {viewingReport && (
-        <ReportCardModal report={viewingReport} onClose={() => setViewingReport(null)} />
+        <ReportCardModal
+          report={viewingReport}
+          studentName={studentName}
+          onClose={() => setViewingReport(null)}
+        />
       )}
     </View>
   );
@@ -578,21 +734,36 @@ function SurahBreakdownCard({ rows }) {
 // ---------------------------------------------------------------------------
 // Custom range tab
 // ---------------------------------------------------------------------------
-function CustomRangeTab({ logs }) {
+function CustomRangeTab({ studentId, studentName, logs, classroomId }) {
   const today = new Date().toISOString().split('T')[0];
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo,   setDateTo]   = useState(today);
   const [summary,  setSummary]  = useState(null);
   const [error,    setError]    = useState(null);
+  const [isDownloading, setIsDownloading] = useState(false);
 
-  function handleGenerate() {
+  async function handleGenerate() {
     setError(null);
     if (!dateFrom || !dateTo) { setError('Please enter both a start and end date.'); return; }
+    if (!DATE_RE.test(dateFrom) || !DATE_RE.test(dateTo)) { setError('Dates must be in YYYY-MM-DD format.'); return; }
     if (dateFrom > dateTo)    { setError('Start date must be before end date.'); return; }
-    // This stays local — it's just a date filter + the same computeStats()
-    // already used above, so there's nothing the backend needs to do here.
-    const filtered = logs.filter(l => l.date >= dateFrom && l.date <= dateTo);
+    // On-screen summary is computed locally; the .docx (with the Progress
+    // section's surah/page ranges) is generated by the backend.
+    const filtered = filterByDate(logs, dateFrom, dateTo);
     setSummary({ ...computeStats(filtered), date_from: dateFrom, date_to: dateTo });
+
+    const params = { student: studentId, start_date: dateFrom, end_date: dateTo };
+    if (classroomId != null) params.classroom = classroomId;
+    const who = studentName ? `${studentName} - ` : '';
+
+    setIsDownloading(true);
+    try {
+      await downloadDocx('/report/custom/docx/', params, `${who}Progress ${dateFrom} to ${dateTo}.docx`);
+    } catch (e) {
+      setError(e.message || 'Could not download the progress report.');
+    } finally {
+      setIsDownloading(false);
+    }
   }
 
   function handleClear() { setSummary(null); setDateFrom(''); setDateTo(today); setError(null); }
@@ -626,8 +797,12 @@ function CustomRangeTab({ logs }) {
         </View>
       )}
 
-      <TouchableOpacity style={s.submitBtn} onPress={handleGenerate}>
-        <Text style={s.submitBtnText}>Generate Summary</Text>
+      <TouchableOpacity
+        style={[s.submitBtn, isDownloading && s.submitBtnDisabled]}
+        onPress={handleGenerate}
+        disabled={isDownloading}
+      >
+        <Text style={s.submitBtnText}>{isDownloading ? 'Preparing…' : 'Generate & Download Summary'}</Text>
       </TouchableOpacity>
 
       {summary && (
@@ -670,7 +845,7 @@ function CustomRangeTab({ logs }) {
 // ---------------------------------------------------------------------------
 // Main export
 // ---------------------------------------------------------------------------
-export function ReportGenerator({ studentId, logs, classroomId, apiBaseUrl }) {
+export function ReportGenerator({ studentId, studentName, logs, classroomId }) {
   const [activeTab, setActiveTab] = useState('trimester');
 
   return (
@@ -697,12 +872,19 @@ export function ReportGenerator({ studentId, logs, classroomId, apiBaseUrl }) {
         ? (
           <TrimesterTab
             studentId={studentId}
+            studentName={studentName}
             logs={logs}
             classroomId={classroomId}
-            apiBaseUrl={apiBaseUrl}
           />
         )
-        : <CustomRangeTab logs={logs} />
+        : (
+          <CustomRangeTab
+            studentId={studentId}
+            studentName={studentName}
+            logs={logs}
+            classroomId={classroomId}
+          />
+        )
       }
     </View>
   );
@@ -748,6 +930,9 @@ const s = StyleSheet.create({
     color: theme.text,
     borderColor: colors.inputBorder,
   },
+
+  commentsInput: { minHeight: 96, textAlignVertical: 'top' },
+  commentsText:  { fontSize: fonts.sizes.body, color: colors.text, lineHeight: 20 },
 
   // Info box
   infoBox:  { marginBottom: spacing.sm, padding: spacing.md, borderRadius: radii.md, borderWidth: 1 },

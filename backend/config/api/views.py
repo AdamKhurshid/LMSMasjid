@@ -10,6 +10,10 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.generics import ListAPIView
 from rest_framework import status
 from django.shortcuts import get_object_or_404
+from rest_framework.exceptions import ValidationError
+from django.http import HttpResponse
+from django.utils.dateparse import parse_date
+from .reportDocx import DOCX_CONTENT_TYPE, build_trimester_report, build_custom_range_report
 
 User = get_user_model()
 
@@ -165,6 +169,53 @@ class ReportCardListCreateView(generics.ListCreateAPIView):
  
 
  
+def _docx_response(content, filename):
+    response = HttpResponse(content, content_type=DOCX_CONTENT_TYPE)
+    response["Content-Disposition"] = f'attachment; filename="{filename}"'
+    # Lets the web portal read the filename on cross-origin downloads.
+    response["Access-Control-Expose-Headers"] = "Content-Disposition"
+    return response
+
+
+class ReportCardDocxView(APIView):
+    """GET /api/report-card/<id>/docx/ — trimester report card as .docx."""
+    def get(self, request, id):
+        report_card = get_object_or_404(
+            Report_Card.objects.select_related("student", "classroom"), id=id)
+        content, filename = build_trimester_report(report_card)
+        return _docx_response(content, filename)
+
+
+class CustomRangeReportDocxView(APIView):
+    """
+    GET /api/report/custom/docx/?student=<id>&classroom=<id>&start_date=YYYY-MM-DD&end_date=YYYY-MM-DD
+    Progress summary for an arbitrary date range as .docx.
+    """
+    def get(self, request):
+        params = request.query_params
+        errors = {}
+        for field in ("student", "start_date", "end_date"):
+            if not params.get(field):
+                errors[field] = "This query parameter is required."
+        if errors:
+            raise ValidationError(errors)
+
+        start_date = parse_date(params["start_date"])
+        end_date = parse_date(params["end_date"])
+        if start_date is None or end_date is None:
+            raise ValidationError({"date": "Dates must be in YYYY-MM-DD format."})
+        if start_date > end_date:
+            raise ValidationError({"end_date": "End date must be on or after the start date."})
+
+        student = get_object_or_404(User, id=params["student"])
+        classroom = None
+        if params.get("classroom"):
+            classroom = get_object_or_404(Class, class_id=params["classroom"])
+
+        content, filename = build_custom_range_report(student, classroom, start_date, end_date)
+        return _docx_response(content, filename)
+
+
 class GetLogsView(generics.GenericAPIView):
     def get(self, request, *args, **kwargs):
         class_id = request.query_params.get('class_id')

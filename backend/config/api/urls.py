@@ -23,6 +23,8 @@ urlpatterns = [
 
     path("get_logs/", GetLogsView.as_view(), name='get_logs'),
     path("report-card/", ReportCardListCreateView.as_view(), name="report-card-list-create"),
+    path("report-card/<int:id>/docx/", ReportCardDocxView.as_view(), name="report-card-docx"),
+    path("report/custom/docx/", CustomRangeReportDocxView.as_view(), name="custom-range-report-docx"),
     
     # Attendance
     path("log_attendance/", LogAttendanceView.as_view(), name="log_attendance"),

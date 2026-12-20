@@ -81,6 +81,9 @@ class Report_Card(models.Model):
     attendance_score = models.IntegerField()  #Out of 5
     trimester = models.IntegerField() #Out of 3
     date = models.DateField()
+    comments = models.TextField(blank=True, default="")
+    start_date = models.DateField(null=True, blank=True)  # Trimester window used for the Progress section
+    end_date = models.DateField(null=True, blank=True)
 
 class Announcement(models.Model):
     announcement_id = models.BigAutoField(primary_key=True)

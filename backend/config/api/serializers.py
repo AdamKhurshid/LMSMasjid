@@ -345,6 +345,9 @@ class CreateReportCardSerializer(serializers.ModelSerializer):
             "attendance_score",
             "trimester",
             "date",
+            "comments",
+            "start_date",
+            "end_date",
         ]
 
     def validate(self, data):
@@ -358,6 +361,10 @@ class CreateReportCardSerializer(serializers.ModelSerializer):
         trimester = data.get("trimester")
         if trimester is not None and not (1 <= trimester <= 3):
             errors["trimester"] = "Must be between 1 and 3."
+
+        start_date, end_date = data.get("start_date"), data.get("end_date")
+        if start_date and end_date and start_date > end_date:
+            errors["end_date"] = "End date must be on or after the start date."
 
         if errors:
             raise serializers.ValidationError(errors)
@@ -378,6 +385,9 @@ class ReportCardSerializer(serializers.ModelSerializer):
             "attendance_score",
             "trimester",
             "date",
+            "comments",
+            "start_date",
+            "end_date",
         ]
 
 class TeacherListSerializer(serializers.ModelSerializer):
