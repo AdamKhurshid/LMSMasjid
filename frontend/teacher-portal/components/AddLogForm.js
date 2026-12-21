@@ -1,22 +1,13 @@
 // components/AddLogForm.js
 // -----------------------------------------------------------------------------
-// Multi-step form for logging a student's recitation session.
-//
-// Steps (when Present):
-//   1 — Attendance
-//   2 — Surah, ayah range, session type, grade, behavior
-//   3 — Assignments & comments
-//
-// If the student is Absent or Excused, steps 2 & 3 are skipped and the form
-// submits immediately after step 1.
-//
-// Props:
-//   onSubmit    {(log: NewLog) => void}  called with the completed log object
-//   initialData {NewLog}                optional — pre-fills all fields (edit mode)
+// Multi-step form for logging or editing a student's recitation session.
+// Locks into edit mode whenever a log already exists for today so duplicate
+// creation cannot occur.
 // -----------------------------------------------------------------------------
 
-import { useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
+  Alert,
   FlatList,
   Modal,
   StyleSheet,
@@ -28,17 +19,85 @@ import {
 import { quranSurahs } from '../data/quran';
 import { colors, spacing, radii } from '../constants/theme';
 
-// Replaces the useTheme hook — mirrors the app's warm cream/bronze palette
-// from constants/theme.js.
 const theme = {
-  background:        colors.background, // '#F7F4EF' warm off-white
-  backgroundElement: colors.surface,    // '#FFFFFF' inputs, segments
-  text:              colors.text,        // '#2A2118' espresso
+  background:        colors.background,
+  backgroundElement: colors.surface,
+  text:              colors.text,
 };
 
-// ---------------------------------------------------------------------------
-// PickerModal — bottom-sheet style list picker
-// ---------------------------------------------------------------------------
+const SURAH_BY_NUMBER = new Map(quranSurahs.map(s => [s.number, s]));
+const REVERSED_SURAHS = [...quranSurahs].reverse();
+
+function resolveSurahName(range) {
+  if (range.surahName) return range.surahName;
+  const surah = SURAH_BY_NUMBER.get(Number(range.surah));
+  return surah ? surah.name : `Surah ${range.surah}`;
+}
+
+function normalizeRanges(rawRanges = []) {
+  return rawRanges.map(range =>
+    range.input_type === 'page'
+      ? { ...range }
+      : { ...range, surahName: resolveSurahName(range) }
+  );
+}
+
+function normalizeAttendanceLabel(attendance) {
+  if (attendance === 1 || attendance === 'Absent') return 'Absent';
+  if (attendance === 2 || attendance === 'Excused Absence' || attendance === 'Excused') {
+    return 'Excused Absence';
+  }
+  return 'Present';
+}
+
+export function getTodayLogSummary(logs = [], todayIsoDate) {
+  const todayLog = logs.find(log => log.date === todayIsoDate);
+  if (!todayLog) {
+    return { hasLog: false, status: 'none', label: 'No logs for today', log: null };
+  }
+
+  const attendance = todayLog.attendance ?? 0;
+  if (attendance === 'Absent' || attendance === 1) {
+    return { hasLog: true, status: 'absent', label: 'Absent', log: todayLog };
+  }
+  if (attendance === 'Excused Absence' || attendance === 2) {
+    return { hasLog: true, status: 'excused', label: 'Excused Absence', log: todayLog };
+  }
+  return { hasLog: true, status: 'present', label: 'Present', log: todayLog };
+}
+
+export function TodayLogStatusCard({ logs = [], todayIsoDate, onPressLog }) {
+  const summary = getTodayLogSummary(logs, todayIsoDate);
+
+  return (
+    <TouchableOpacity
+      disabled={!summary.hasLog || !onPressLog}
+      onPress={() => summary.hasLog && onPressLog?.(summary.log)}
+      style={[
+        s.statusCard,
+        {
+          backgroundColor: theme.backgroundElement,
+          borderColor:
+            summary.status === 'absent'
+              ? colors.error ?? '#B91C1C'
+              : summary.status === 'excused'
+              ? colors.warning ?? '#B45309'
+              : colors.border,
+        },
+      ]}
+    >
+      <Text style={[s.statusTitle, { color: theme.text }]}>
+        {summary.hasLog ? `Today: ${summary.label}` : 'No logs for today'}
+      </Text>
+      {summary.hasLog && (summary.status === 'absent' || summary.status === 'excused') && (
+        <Text style={[s.statusSub, { color: colors.textMuted }]}>
+          Attendance recorded — tap to edit today’s log.
+        </Text>
+      )}
+    </TouchableOpacity>
+  );
+}
+
 function PickerModal({ visible, items, labelFn, onSelect, onClose, title }) {
   return (
     <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
@@ -56,7 +115,10 @@ function PickerModal({ visible, items, labelFn, onSelect, onClose, title }) {
             renderItem={({ item }) => (
               <TouchableOpacity
                 style={[s.pickerItem, { borderBottomColor: colors.border }]}
-                onPress={() => { onSelect(item); onClose(); }}
+                onPress={() => {
+                  onSelect(item);
+                  onClose();
+                }}
               >
                 <Text style={{ color: theme.text, fontSize: 16 }}>{labelFn(item)}</Text>
               </TouchableOpacity>
@@ -68,10 +130,7 @@ function PickerModal({ visible, items, labelFn, onSelect, onClose, title }) {
   );
 }
 
-// ---------------------------------------------------------------------------
-// SegmentControl — pill-style toggle for 2–3 options
-// ---------------------------------------------------------------------------
-function SegmentControl({ options, value, onChange, theme }) {
+function SegmentControl({ options, value, onChange }) {
   return (
     <View style={[s.segment, { backgroundColor: theme.backgroundElement }]}>
       {options.map(opt => {
@@ -79,7 +138,10 @@ function SegmentControl({ options, value, onChange, theme }) {
         return (
           <TouchableOpacity
             key={opt.value}
-            style={[s.segmentBtn, active && { backgroundColor: theme.background, ...segmentActiveShadow }]}
+            style={[
+              s.segmentBtn,
+              active && { backgroundColor: theme.background, ...segmentActiveShadow },
+            ]}
             onPress={() => onChange(opt.value)}
           >
             <Text style={[s.segmentLabel, { color: active ? theme.text : colors.textMuted }]}>
@@ -100,9 +162,6 @@ const segmentActiveShadow = {
   elevation: 2,
 };
 
-// ---------------------------------------------------------------------------
-// Small reusable sub-components
-// ---------------------------------------------------------------------------
 function SectionLabel({ text }) {
   return <Text style={s.label}>{text}</Text>;
 }
@@ -127,83 +186,147 @@ function OutlineButton({ label, onPress }) {
   );
 }
 
-// ---------------------------------------------------------------------------
-// AddLogForm
-// ---------------------------------------------------------------------------
-export function AddLogForm({ onSubmit, initialData, skipAttendanceStep = false }) {
-  const [currentStep, setCurrentStep] = useState(skipAttendanceStep ? 2 : 1);
-  const [attendance, setAttendance]   = useState(initialData?.attendance ?? 'Present');
+export function AddLogForm({
+  onSubmit,
+  initialData,
+  existingTodayLog = null,
+  todayLogs = [],
+  todayIsoDate = null,
+  onRequestEditTodayLog,
+  skipAttendanceStep = false,
+}) {
+  const lockedTodayLog = useMemo(() => {
+    if (existingTodayLog) return existingTodayLog;
+    if (todayIsoDate && Array.isArray(todayLogs) && todayLogs.length > 0) {
+      return getTodayLogSummary(todayLogs, todayIsoDate).log;
+    }
+    return null;
+  }, [existingTodayLog, todayLogs, todayIsoDate]);
 
-  const initialSurahObj = initialData?.surah
-    ? quranSurahs.find(s => s.number === initialData.surah) ?? null
+  const activeSource = lockedTodayLog ?? initialData ?? null;
+  const isEditLocked = Boolean(lockedTodayLog || initialData);
+  const lockedLogId = activeSource?.log_id ?? activeSource?.id ?? null;
+
+  const [currentStep, setCurrentStep] = useState(skipAttendanceStep ? 2 : 1);
+  const [attendance, setAttendance] = useState(
+    normalizeAttendanceLabel(activeSource?.attendance ?? 0)
+  );
+
+  const initialSurahObj = activeSource?.surah
+    ? SURAH_BY_NUMBER.get(activeSource.surah) ?? null
     : null;
 
   const [selectedSurah, setSelectedSurah] = useState(initialSurahObj);
-  const [ayahStart, setAyahStart]         = useState(initialData?.ayahStart ?? null);
-  const [ayahEnd, setAyahEnd]             = useState(initialData?.ayahEnd ?? null);
+  const [ayahStart, setAyahStart]         = useState(activeSource?.ayahStart ?? null);
+  const [ayahEnd, setAyahEnd]             = useState(activeSource?.ayahEnd ?? null);
   const [inputType, setInputType]         = useState('ayah');
   const [pageStart, setPageStart]         = useState('');
   const [pageEnd, setPageEnd]             = useState('');
-  const [readingType, setReadingType]     = useState(initialData?.type ?? 'Memorization');
-  const [selectedGrade, setGrade]         = useState(initialData?.grade ?? 'pass');
-  const [behavior, setBehavior]           = useState(initialData?.behavior ?? 5);
-  const [assignments, setAssignments]     = useState(initialData?.assignments ?? '');
-  const [ranges, setRanges]                 = useState(initialData?.ranges ?? []);
+  const [readingType, setReadingType]     = useState(activeSource?.type ?? 'Memorization');
+  const [selectedGrade, setGrade]         = useState(activeSource?.grade ?? 'pass');
+  const [behavior, setBehavior]           = useState(activeSource?.behavior ?? 5);
+  const [assignments, setAssignments]     = useState(
+    activeSource?.comments ?? activeSource?.assignments ?? ''
+  );
+  const [ranges, setRanges]                 = useState(() => normalizeRanges(activeSource?.ranges));
 
   const [surahModalVisible,     setSurahModalVisible]     = useState(false);
   const [startAyahModalVisible, setStartAyahModalVisible] = useState(false);
   const [endAyahModalVisible,   setEndAyahModalVisible]   = useState(false);
+  const [isSubmitting,          setIsSubmitting]          = useState(false);
 
-  const ayahStartOptions = selectedSurah
-    ? Array.from({ length: selectedSurah.ayahs }, (_, i) => i + 1)
-    : [];
-  const ayahEndOptions = selectedSurah && ayahStart
-    ? Array.from({ length: selectedSurah.ayahs - ayahStart + 1 }, (_, i) => ayahStart + i)
-    : selectedSurah
-    ? Array.from({ length: selectedSurah.ayahs }, (_, i) => i + 1)
-    : [];
+  useEffect(() => {
+    const nextAttendance = normalizeAttendanceLabel(activeSource?.attendance ?? 0);
+    const nextIsAbsent =
+      nextAttendance === 'Absent' || nextAttendance === 'Excused Absence';
+
+    setCurrentStep(skipAttendanceStep && !nextIsAbsent ? 2 : 1);
+    setAttendance(nextAttendance);
+    setSelectedSurah(
+      activeSource?.surah ? SURAH_BY_NUMBER.get(activeSource.surah) ?? null : null
+    );
+    setAyahStart(activeSource?.ayahStart ?? null);
+    setAyahEnd(activeSource?.ayahEnd ?? null);
+    setInputType('ayah');
+    setPageStart('');
+    setPageEnd('');
+    setReadingType(activeSource?.type ?? 'Memorization');
+    setGrade(activeSource?.grade ?? 'pass');
+    setBehavior(activeSource?.behavior ?? 5);
+    setAssignments(activeSource?.comments ?? activeSource?.assignments ?? '');
+    setRanges(normalizeRanges(activeSource?.ranges));
+  }, [activeSource, skipAttendanceStep]);
+
+  const ayahStartOptions = useMemo(() => {
+    if (!selectedSurah) return [];
+    return Array.from({ length: selectedSurah.ayahs }, (_, i) => i + 1);
+  }, [selectedSurah]);
+
+  const ayahEndOptions = useMemo(() => {
+    if (!selectedSurah) return [];
+    const start = ayahStart ?? 1;
+    return Array.from({ length: selectedSurah.ayahs - start + 1 }, (_, i) => start + i);
+  }, [selectedSurah, ayahStart]);
 
   const isAbsent = attendance === 'Absent' || attendance === 'Excused Absence';
   const canStep2 = ranges.length > 0;
 
+  const canAddRangeAyah =
+    selectedSurah !== null &&
+    ayahStart !== null &&
+    ayahEnd !== null &&
+    ayahEnd >= ayahStart;
 
-  const canAddRangeAyah = selectedSurah !== null && ayahStart !== null && ayahEnd !== null;
-
-  const isValidPageNumber = (val) => {
+  const isValidPageNumber = val => {
     if (val === '' || val === null || val === undefined) return false;
     const n = Number(val);
     return Number.isInteger(n) && n >= 1 && n <= 604;
   };
+
+  const pageStartNum = Number(pageStart);
+  const pageEndNum = Number(pageEnd);
   const canAddRangePage =
-    isValidPageNumber(pageStart) && isValidPageNumber(pageEnd) && Number(pageEnd) >= Number(pageStart);
+    isValidPageNumber(pageStart) &&
+    isValidPageNumber(pageEnd) &&
+    pageEndNum >= pageStartNum;
+
+  const pageValidationError = useMemo(() => {
+    if (inputType !== 'page' || (!pageStart && !pageEnd)) return null;
+    if (pageStart && !isValidPageNumber(pageStart)) return 'Starting page must be 1–604.';
+    if (pageEnd && !isValidPageNumber(pageEnd)) return 'Ending page must be 1–604.';
+    if (pageStart && pageEnd && pageEndNum < pageStartNum) {
+      return 'Ending page must be greater than or equal to starting page.';
+    }
+    return null;
+  }, [inputType, pageStart, pageEnd, pageStartNum, pageEndNum]);
 
   const canAddRange = inputType === 'ayah' ? canAddRangeAyah : canAddRangePage;
 
-  const handleAddRange = () => {
-    if (!canAddRange) return;
+  const hasPendingRangeInput =
+    inputType === 'ayah'
+      ? Boolean(selectedSurah || ayahStart || ayahEnd)
+      : Boolean(pageStart || pageEnd);
 
-    const newRange =
-      inputType === 'ayah'
-        ? {
-            input_type: 'ayah',
-            log_type: readingType === 'Memorization' ? 1 : 2,
-            passed: selectedGrade === 'pass',
-            surah: selectedSurah?.number,
-            surahName: selectedSurah?.name,
-            ayah_init: ayahStart,
-            ayah_final: ayahEnd,
-          }
-        : {
-            input_type: 'page',
-            log_type: readingType === 'Memorization' ? 1 : 2,
-            passed: selectedGrade === 'pass',
-            page_init: Number(pageStart),
-            page_final: Number(pageEnd),
-          };
+  const buildPendingRange = () =>
+    inputType === 'ayah'
+      ? {
+          input_type: 'ayah',
+          log_type: readingType === 'Memorization' ? 1 : 2,
+          passed: selectedGrade === 'pass',
+          surah: selectedSurah.number,
+          surahName: selectedSurah.name,
+          ayah_init: ayahStart,
+          ayah_final: ayahEnd,
+        }
+      : {
+          input_type: 'page',
+          log_type: readingType === 'Memorization' ? 1 : 2,
+          passed: selectedGrade === 'pass',
+          page_init: pageStartNum,
+          page_final: pageEndNum,
+        };
 
-    setRanges(prev => [newRange, ...prev]);
-
-    // Clear the inputs so the sub-section is ready for another range.
+  const clearRangeInputs = () => {
     setSelectedSurah(null);
     setAyahStart(null);
     setAyahEnd(null);
@@ -213,13 +336,104 @@ export function AddLogForm({ onSubmit, initialData, skipAttendanceStep = false }
     setGrade('pass');
   };
 
-  const removeRange = (index) => {
+  const handleAddRange = () => {
+    if (!canAddRange) return;
+    setRanges(prev => [buildPendingRange(), ...prev]);
+    clearRangeInputs();
+  };
+
+  const removeRange = index => {
     setRanges(prev => prev.filter((_, i) => i !== index));
   };
 
+  function resetForm() {
+    clearRangeInputs();
+    setInputType('ayah');
+    setBehavior(5);
+    setAttendance('Present');
+    setAssignments('');
+    setCurrentStep(skipAttendanceStep ? 2 : 1);
+  }
+
+  async function submitPayload(overrideAttendance = attendance) {
+    if (isSubmitting) return;
+
+    if (!isEditLocked && lockedTodayLog) {
+      Alert.alert(
+        'Log Already Exists',
+        'A log already exists for today. Editing the existing log instead.'
+      );
+      onRequestEditTodayLog?.(lockedTodayLog);
+      return;
+    }
+
+    const absent =
+      overrideAttendance === 'Absent' || overrideAttendance === 'Excused Absence';
+
+    setIsSubmitting(true);
+    try {
+      await onSubmit({
+        mode: isEditLocked ? 'update' : 'create',
+        log_id: lockedLogId,
+        attendance: overrideAttendance,
+        behavior: absent ? null : behavior,
+        type: readingType,
+        comments: assignments.trim(),
+        ranges: absent ? [] : ranges,
+      });
+      if (!isEditLocked) {
+        resetForm();
+      }
+    } finally {
+      setIsSubmitting(false);
+    }
+  }
+
+  function proceedFromStep2() {
+    setCurrentStep(3);
+  }
+
   function handleNext() {
-    if (currentStep === 1) { isAbsent ? handleSubmit() : setCurrentStep(2); }
-    else if (currentStep === 2 && canStep2) { setCurrentStep(3); }
+    if (currentStep === 1) {
+      if (isAbsent) {
+        submitPayload(attendance);
+      } else {
+        setCurrentStep(2);
+      }
+      return;
+    }
+
+    if (currentStep === 2) {
+      if (hasPendingRangeInput && canAddRange) {
+        Alert.alert(
+          'Unadded Range',
+          'You have a completed range that has not been added yet. Include it before continuing?',
+          [
+            {
+              text: 'Discard Draft',
+              style: 'destructive',
+              onPress: () => {
+                clearRangeInputs();
+                if (canStep2) proceedFromStep2();
+              },
+            },
+            {
+              text: 'Add & Continue',
+              onPress: () => {
+                setRanges(prev => [buildPendingRange(), ...prev]);
+                clearRangeInputs();
+                proceedFromStep2();
+              },
+            },
+          ]
+        );
+        return;
+      }
+
+      if (canStep2) {
+        proceedFromStep2();
+      }
+    }
   }
 
   function handleBack() {
@@ -227,36 +441,24 @@ export function AddLogForm({ onSubmit, initialData, skipAttendanceStep = false }
     if (currentStep === 3) setCurrentStep(2);
   }
 
-  function handleSubmit() {
-    onSubmit({
-      attendance,
-      behavior,
-      type: readingType,
-      comments: assignments.trim() || undefined,
-      ranges: ranges,
-      
-    });
-
-    // Reset to defaults after submission.
-    setSelectedSurah(null); setAyahStart(null); setAyahEnd(null);
-    setInputType('ayah'); setPageStart(''); setPageEnd('');
-    setReadingType('Memorization'); setBehavior(5);
-    setAttendance('Present'); setGrade('pass');
-    setAssignments(''); setCurrentStep(1);
-  }
-
-  // Step progress dots — only shown when there are multiple steps to navigate.
   function StepDots() {
     return (
       <View style={s.stepDots}>
         {[1, 2, 3].map(n => (
           <View
             key={n}
-            style={[s.dot, {
-              backgroundColor: n === currentStep ? colors.primary
-                : n < currentStep ? colors.primaryLight : colors.border,
-              width: n === currentStep ? 20 : 8,
-            }]}
+            style={[
+              s.dot,
+              {
+                backgroundColor:
+                  n === currentStep
+                    ? colors.primary
+                    : n < currentStep
+                    ? colors.primaryLight
+                    : colors.border,
+                width: n === currentStep ? 20 : 8,
+              },
+            ]}
           />
         ))}
       </View>
@@ -265,53 +467,69 @@ export function AddLogForm({ onSubmit, initialData, skipAttendanceStep = false }
 
   return (
     <View>
+      {lockedTodayLog && (
+        <View style={[s.lockBanner, { borderColor: colors.primary, backgroundColor: theme.backgroundElement }]}>
+          <Text style={[s.lockBannerTitle, { color: theme.text }]}>
+            Today’s log already exists
+          </Text>
+          <Text style={[s.lockBannerBody, { color: colors.textMuted }]}>
+            The student was already marked as {normalizeAttendanceLabel(lockedTodayLog.attendance)}. You can edit the existing log instead of creating a new one.
+          </Text>
+        </View>
+      )}
+
       {!isAbsent && <StepDots />}
 
-      {/* ── STEP 1: Attendance ── */}
       {currentStep === 1 && (
         <View>
           <SectionLabel text="Attendance" />
           <SegmentControl
             options={[
-              { label: 'Present',  value: 'Present' },
-              { label: 'Absent',   value: 'Absent' },
-              { label: 'Excused',  value: 'Excused Absence' },
+              { label: 'Present', value: 'Present' },
+              { label: 'Absent',  value: 'Absent' },
+              { label: 'Excused', value: 'Excused Absence' },
             ]}
             value={attendance}
             onChange={setAttendance}
-            theme={theme}
           />
           <PrimaryButton
-            label={isAbsent ? (initialData ? 'Save Changes' : 'Submit Log') : 'Next →'}
-            onPress={() => {
-              handleNext();
-              if (isAbsent) 
-                alert("Log has been submitted successfully!");
-            }}
+            label={
+              isSubmitting
+                ? 'Saving…'
+                : isAbsent
+                ? isEditLocked
+                  ? 'Save Changes'
+                  : 'Submit Log'
+                : 'Next →'
+            }
+            disabled={isSubmitting}
+            onPress={handleNext}
           />
         </View>
       )}
 
-     {/* ── STEP 2: Surah + ayah range + type + grade + behavior ── */}
       {currentStep === 2 && !isAbsent && (
         <View>
-          {/* ── Added ranges list ── */}
           {ranges.length > 0 && (
             <View style={{ marginBottom: spacing.md }}>
               <SectionLabel text={`Ranges Added (${ranges.length})`} />
               {ranges.map((range, index) => (
                 <View
-                  key={index}
-                  style={[s.rangeCard, { backgroundColor: theme.backgroundElement, borderColor: colors.border }]}
+                  key={`${range.input_type}-${range.surah ?? range.page_init}-${index}`}
+                  style={[
+                    s.rangeCard,
+                    { backgroundColor: theme.backgroundElement, borderColor: colors.border },
+                  ]}
                 >
                   <View style={{ flex: 1 }}>
                     <Text style={[s.rangeCardTitle, { color: theme.text }]}>
                       {range.input_type === 'page'
                         ? `Page ${range.page_init}-${range.page_final}`
-                        : `${range.surahName ?? `Surah ${range.surah}`} · ${range.ayah_init}-${range.ayah_final}`}
+                        : `${resolveSurahName(range)} · ${range.ayah_init}-${range.ayah_final}`}
                     </Text>
                     <Text style={[s.rangeCardSubtitle, { color: colors.textMuted }]}>
-                      {range.log_type === 1 ? 'Memorization' : 'Review'} · {range.passed ? 'Pass ✓' : 'Fail ✗'}
+                      {range.log_type === 1 ? 'Memorization' : 'Review'} ·{' '}
+                      {range.passed ? 'Pass ✓' : 'Fail ✗'}
                     </Text>
                   </View>
                   <TouchableOpacity
@@ -326,25 +544,31 @@ export function AddLogForm({ onSubmit, initialData, skipAttendanceStep = false }
             </View>
           )}
 
-          {/* ── New range entry sub-section ── */}
           <View style={[s.rangeFormBox, { borderColor: colors.border }]}>
             <SectionLabel text="Log By" />
             <SegmentControl
-              options={[{ label: 'Ayah', value: 'ayah' }, { label: 'Page', value: 'page' }]}
+              options={[
+                { label: 'Ayah', value: 'ayah' },
+                { label: 'Page', value: 'page' },
+              ]}
               value={inputType}
               onChange={setInputType}
-              theme={theme}
             />
 
             {inputType === 'ayah' ? (
               <>
                 <SectionLabel text="Surah" />
                 <TouchableOpacity
-                  style={[s.picker, { backgroundColor: theme.backgroundElement, borderColor: colors.border }]}
+                  style={[
+                    s.picker,
+                    { backgroundColor: theme.backgroundElement, borderColor: colors.border },
+                  ]}
                   onPress={() => setSurahModalVisible(true)}
                 >
                   <Text style={{ color: selectedSurah ? theme.text : colors.textMuted, fontSize: 15 }}>
-                    {selectedSurah ? `${selectedSurah.number}. ${selectedSurah.name}` : 'Select Surah'}
+                    {selectedSurah
+                      ? `${selectedSurah.number}. ${selectedSurah.name}`
+                      : 'Select Surah'}
                   </Text>
                   <Text style={{ color: colors.textMuted }}>›</Text>
                 </TouchableOpacity>
@@ -353,7 +577,11 @@ export function AddLogForm({ onSubmit, initialData, skipAttendanceStep = false }
                   <View style={{ flex: 1 }}>
                     <SectionLabel text="Ayah Start" />
                     <TouchableOpacity
-                      style={[s.picker, { backgroundColor: theme.backgroundElement, borderColor: colors.border }, !selectedSurah && s.pickerDisabled]}
+                      style={[
+                        s.picker,
+                        { backgroundColor: theme.backgroundElement, borderColor: colors.border },
+                        !selectedSurah && s.pickerDisabled,
+                      ]}
                       onPress={() => selectedSurah && setStartAyahModalVisible(true)}
                       disabled={!selectedSurah}
                     >
@@ -366,7 +594,11 @@ export function AddLogForm({ onSubmit, initialData, skipAttendanceStep = false }
                   <View style={{ flex: 1 }}>
                     <SectionLabel text="Ayah End" />
                     <TouchableOpacity
-                      style={[s.picker, { backgroundColor: theme.backgroundElement, borderColor: colors.border }, !ayahStart && s.pickerDisabled]}
+                      style={[
+                        s.picker,
+                        { backgroundColor: theme.backgroundElement, borderColor: colors.border },
+                        !ayahStart && s.pickerDisabled,
+                      ]}
                       onPress={() => ayahStart && setEndAyahModalVisible(true)}
                       disabled={!ayahStart}
                     >
@@ -379,48 +611,71 @@ export function AddLogForm({ onSubmit, initialData, skipAttendanceStep = false }
                 </View>
               </>
             ) : (
-              <View style={s.row}>
-                <View style={{ flex: 1 }}>
-                  <SectionLabel text="Starting Page" />
-                  <TextInput
-                    style={[s.pageInput, { backgroundColor: theme.backgroundElement, color: theme.text, borderColor: colors.border }]}
-                    placeholder="1–604"
-                    placeholderTextColor={colors.textMuted}
-                    keyboardType="number-pad"
-                    maxLength={3}
-                    value={pageStart}
-                    onChangeText={(t) => setPageStart(t.replace(/[^0-9]/g, ''))}
-                  />
+              <>
+                <View style={s.row}>
+                  <View style={{ flex: 1 }}>
+                    <SectionLabel text="Starting Page" />
+                    <TextInput
+                      style={[
+                        s.pageInput,
+                        {
+                          backgroundColor: theme.backgroundElement,
+                          color: theme.text,
+                          borderColor: colors.border,
+                        },
+                      ]}
+                      placeholder="1–604"
+                      placeholderTextColor={colors.textMuted}
+                      keyboardType="number-pad"
+                      maxLength={3}
+                      value={pageStart}
+                      onChangeText={t => setPageStart(t.replace(/[^0-9]/g, ''))}
+                    />
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <SectionLabel text="Ending Page" />
+                    <TextInput
+                      style={[
+                        s.pageInput,
+                        {
+                          backgroundColor: theme.backgroundElement,
+                          color: theme.text,
+                          borderColor: colors.border,
+                        },
+                      ]}
+                      placeholder="1–604"
+                      placeholderTextColor={colors.textMuted}
+                      keyboardType="number-pad"
+                      maxLength={3}
+                      value={pageEnd}
+                      onChangeText={t => setPageEnd(t.replace(/[^0-9]/g, ''))}
+                    />
+                  </View>
                 </View>
-                <View style={{ flex: 1 }}>
-                  <SectionLabel text="Ending Page" />
-                  <TextInput
-                    style={[s.pageInput, { backgroundColor: theme.backgroundElement, color: theme.text, borderColor: colors.border }]}
-                    placeholder="1–604"
-                    placeholderTextColor={colors.textMuted}
-                    keyboardType="number-pad"
-                    maxLength={3}
-                    value={pageEnd}
-                    onChangeText={(t) => setPageEnd(t.replace(/[^0-9]/g, ''))}
-                  />
-                </View>
-              </View>
+                {pageValidationError && (
+                  <Text style={s.validationText}>{pageValidationError}</Text>
+                )}
+              </>
             )}
 
             <SectionLabel text="Session Type" />
             <SegmentControl
-              options={[{ label: 'Memorization', value: 'Memorization' }, { label: 'Review', value: 'Review' }]}
+              options={[
+                { label: 'Memorization', value: 'Memorization' },
+                { label: 'Review', value: 'Review' },
+              ]}
               value={readingType}
               onChange={setReadingType}
-              theme={theme}
             />
 
             <SectionLabel text="Grade" />
             <SegmentControl
-              options={[{ label: 'Pass ✓', value: 'pass' }, { label: 'Fail ✗', value: 'fail' }]}
+              options={[
+                { label: 'Pass ✓', value: 'pass' },
+                { label: 'Fail ✗', value: 'fail' },
+              ]}
               value={selectedGrade}
               onChange={setGrade}
-              theme={theme}
             />
 
             <TouchableOpacity
@@ -428,7 +683,9 @@ export function AddLogForm({ onSubmit, initialData, skipAttendanceStep = false }
               onPress={handleAddRange}
               disabled={!canAddRange}
             >
-              <Text style={[s.addRangeBtnText, !canAddRange && s.addRangeBtnTextDisabled]}>+ Add Range</Text>
+              <Text style={[s.addRangeBtnText, !canAddRange && s.addRangeBtnTextDisabled]}>
+                + Add Range
+              </Text>
             </TouchableOpacity>
           </View>
 
@@ -439,12 +696,20 @@ export function AddLogForm({ onSubmit, initialData, skipAttendanceStep = false }
                 key={score}
                 style={[
                   s.behaviorBtn,
-                  { backgroundColor: behavior === score ? colors.primary : theme.backgroundElement,
-                    borderColor: behavior === score ? colors.primary : colors.border },
+                  {
+                    backgroundColor:
+                      behavior === score ? colors.primary : theme.backgroundElement,
+                    borderColor: behavior === score ? colors.primary : colors.border,
+                  },
                 ]}
                 onPress={() => setBehavior(score)}
               >
-                <Text style={[s.behaviorLabel, { color: behavior === score ? '#fff' : colors.textMuted }]}>
+                <Text
+                  style={[
+                    s.behaviorLabel,
+                    { color: behavior === score ? '#fff' : colors.textMuted },
+                  ]}
+                >
                   {score}
                 </Text>
               </TouchableOpacity>
@@ -454,18 +719,28 @@ export function AddLogForm({ onSubmit, initialData, skipAttendanceStep = false }
           <View style={[s.row, { marginTop: spacing.xl }]}>
             {!skipAttendanceStep && <OutlineButton label="← Back" onPress={handleBack} />}
             <View style={{ flex: 2 }}>
-              <PrimaryButton label="Next →" onPress={handleNext} disabled={!canStep2} />
+              <PrimaryButton
+                label="Next →"
+                onPress={handleNext}
+                disabled={!canStep2 && !canAddRange}
+              />
             </View>
           </View>
         </View>
       )}
 
-      {/* ── STEP 3: Assignments & comments ── */}
       {currentStep === 3 && !isAbsent && (
         <View>
           <SectionLabel text="Assignments & Comments" />
           <TextInput
-            style={[s.textArea, { backgroundColor: theme.backgroundElement, color: theme.text, borderColor: colors.border }]}
+            style={[
+              s.textArea,
+              {
+                backgroundColor: theme.backgroundElement,
+                color: theme.text,
+                borderColor: colors.border,
+              },
+            ]}
             placeholder="Enter homework, targets, or observations…"
             placeholderTextColor={colors.textMuted}
             multiline
@@ -478,22 +753,30 @@ export function AddLogForm({ onSubmit, initialData, skipAttendanceStep = false }
             <OutlineButton label="← Back" onPress={handleBack} />
             <View style={{ flex: 2 }}>
               <PrimaryButton
-                label={initialData ? 'Save Changes' : 'Submit Log'}
-                onPress={() => {
-                  handleSubmit();
-                }}
+                label={
+                  isSubmitting
+                    ? 'Saving…'
+                    : isEditLocked
+                    ? 'Save Changes'
+                    : 'Submit Log'
+                }
+                disabled={isSubmitting}
+                onPress={() => submitPayload(attendance)}
               />
             </View>
           </View>
         </View>
       )}
 
-      {/* ── Pickers ── */}
       <PickerModal
         visible={surahModalVisible}
-        items={quranSurahs.toReversed()}
+        items={REVERSED_SURAHS}
         labelFn={s2 => `${s2.number}. ${s2.name}`}
-        onSelect={s2 => { setSelectedSurah(s2); setAyahStart(null); setAyahEnd(null); }}
+        onSelect={s2 => {
+          setSelectedSurah(s2);
+          setAyahStart(null);
+          setAyahEnd(null);
+        }}
         onClose={() => setSurahModalVisible(false)}
         title="Select Surah"
       />
@@ -501,7 +784,10 @@ export function AddLogForm({ onSubmit, initialData, skipAttendanceStep = false }
         visible={startAyahModalVisible}
         items={ayahStartOptions}
         labelFn={n => String(n)}
-        onSelect={n => { setAyahStart(n); setAyahEnd(null); }}
+        onSelect={n => {
+          setAyahStart(n);
+          setAyahEnd(null);
+        }}
         onClose={() => setStartAyahModalVisible(false)}
         title="Select Starting Ayah"
       />
@@ -517,15 +803,15 @@ export function AddLogForm({ onSubmit, initialData, skipAttendanceStep = false }
   );
 }
 
-// ---------------------------------------------------------------------------
-// Styles
-// ---------------------------------------------------------------------------
 const s = StyleSheet.create({
-  // Step dots
+  lockBanner: { borderWidth: 1, borderRadius: radii.lg, padding: spacing.md, marginBottom: spacing.md },
+  lockBannerTitle: { fontSize: 14, fontWeight: '700' },
+  lockBannerBody: { fontSize: 12, marginTop: 2 },
+  statusCard: { borderWidth: 1, borderRadius: radii.lg, padding: spacing.md, marginBottom: spacing.md },
+  statusTitle: { fontSize: 15, fontWeight: '700' },
+  statusSub: { fontSize: 13, marginTop: 4 },
   stepDots: { flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: spacing.lg, alignSelf: 'center' },
-  dot:      { height: 8, borderRadius: radii.pill },
-
-  // Labels
+  dot: { height: 8, borderRadius: radii.pill },
   label: {
     fontSize: 12,
     fontWeight: '700',
@@ -535,13 +821,9 @@ const s = StyleSheet.create({
     marginTop: spacing.lg,
     marginBottom: spacing.sm,
   },
-
-  // Segment control
-  segment:      { flexDirection: 'row', borderRadius: radii.lg, padding: 4 },
-  segmentBtn:   { flex: 1, paddingVertical: 10, borderRadius: radii.md, alignItems: 'center' },
+  segment: { flexDirection: 'row', borderRadius: radii.lg, padding: 4 },
+  segmentBtn: { flex: 1, paddingVertical: 10, borderRadius: radii.md, alignItems: 'center' },
   segmentLabel: { fontSize: 14, fontWeight: '600' },
-
-  // Picker rows
   picker: {
     flexDirection: 'row',
     justifyContent: 'space-between',
@@ -552,22 +834,9 @@ const s = StyleSheet.create({
   },
   pickerDisabled: { opacity: 0.4 },
   row: { flexDirection: 'row', gap: spacing.md },
-
-  // Page-mode text inputs — same visual weight as the picker boxes above
-  pageInput: {
-    padding: spacing.lg,
-    borderRadius: radii.lg,
-    borderWidth: 1,
-    fontSize: 15,
-  },
-
-  // Multi-range: bordered sub-section for entering a new range
-  rangeFormBox: {
-    borderWidth: 1,
-    borderRadius: radii.lg,
-    padding: spacing.md,
-    marginTop: spacing.sm,
-  },
+  pageInput: { padding: spacing.lg, borderRadius: radii.lg, borderWidth: 1, fontSize: 15 },
+  validationText: { color: colors.error ?? '#B91C1C', fontSize: 12, marginTop: spacing.xs ?? 4 },
+  rangeFormBox: { borderWidth: 1, borderRadius: radii.lg, padding: spacing.md, marginTop: spacing.sm },
   addRangeBtn: {
     marginTop: spacing.lg,
     paddingVertical: 12,
@@ -578,8 +847,6 @@ const s = StyleSheet.create({
   addRangeBtnDisabled: { backgroundColor: colors.disabled },
   addRangeBtnText: { color: colors.primary, fontSize: 15, fontWeight: '700' },
   addRangeBtnTextDisabled: { color: colors.textMuted },
-
-  // Multi-range: list of already-added ranges
   rangeCard: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -599,19 +866,9 @@ const s = StyleSheet.create({
     marginLeft: spacing.sm,
   },
   rangeCardRemoveText: { color: colors.textMuted, fontSize: 16, fontWeight: '700' },
-
-  // Behavior score buttons
   behaviorRow: { flexDirection: 'row', gap: spacing.sm },
-  behaviorBtn: {
-    flex: 1,
-    paddingVertical: 12,
-    borderRadius: radii.lg,
-    alignItems: 'center',
-    borderWidth: 1,
-  },
+  behaviorBtn: { flex: 1, paddingVertical: 12, borderRadius: radii.lg, alignItems: 'center', borderWidth: 1 },
   behaviorLabel: { fontSize: 16, fontWeight: '700' },
-
-  // Assignments text area
   textArea: {
     borderRadius: radii.lg,
     padding: spacing.md,
@@ -621,11 +878,15 @@ const s = StyleSheet.create({
     borderWidth: 1,
     lineHeight: 22,
   },
-
-  // Buttons
-  primaryBtn:         { backgroundColor: colors.primary, padding: spacing.lg, borderRadius: radii.lg, alignItems: 'center', marginTop: spacing.lg },
+  primaryBtn: {
+    backgroundColor: colors.primary,
+    padding: spacing.lg,
+    borderRadius: radii.lg,
+    alignItems: 'center',
+    marginTop: spacing.lg,
+  },
   primaryBtnDisabled: { backgroundColor: colors.disabled },
-  primaryBtnText:     { color: '#fff', fontSize: 16, fontWeight: '700' },
+  primaryBtnText: { color: '#fff', fontSize: 16, fontWeight: '700' },
   outlineBtn: {
     flex: 1,
     padding: spacing.lg,
@@ -636,11 +897,9 @@ const s = StyleSheet.create({
     borderColor: colors.border,
   },
   outlineBtnText: { color: colors.textMuted, fontSize: 16, fontWeight: '600' },
-
-  // Picker bottom sheet
   pickerOverlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.45)', justifyContent: 'flex-end' },
-  pickerSheet:   { maxHeight: '60%', borderTopLeftRadius: radii.xl, borderTopRightRadius: radii.xl },
-  pickerHeader:  {
+  pickerSheet: { maxHeight: '60%', borderTopLeftRadius: radii.xl, borderTopRightRadius: radii.xl },
+  pickerHeader: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
@@ -648,6 +907,6 @@ const s = StyleSheet.create({
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
   pickerTitle: { fontSize: 17, fontWeight: '700' },
-  pickerDone:  { fontSize: 16, fontWeight: '600' },
-  pickerItem:  { padding: spacing.lg, borderBottomWidth: StyleSheet.hairlineWidth },
+  pickerDone: { fontSize: 16, fontWeight: '600' },
+  pickerItem: { padding: spacing.lg, borderBottomWidth: StyleSheet.hairlineWidth },
 });

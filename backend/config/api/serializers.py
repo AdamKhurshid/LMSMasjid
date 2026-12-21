@@ -6,6 +6,7 @@ from django.utils import timezone
 from datetime import timedelta
 from django.db import transaction
 from api.resolvePages import resolvePages
+from django.shortcuts import get_object_or_404
 
 User = get_user_model()
 
@@ -241,66 +242,69 @@ class QuranRangeSerializer(serializers.Serializer):
 
         return data
 
+def _create_ranges_for_log(log, ranges_data):
+    for range_data in ranges_data:
+        passed = range_data.get("passed", None)
+        log_type = range_data.get("log_type", None)
+
+        if range_data["input_type"] == "ayah":
+            QuranRange.objects.create(
+                log=log,
+                passed=passed,
+                log_type=log_type,
+                surah=range_data["surah"],
+                ayah_init=range_data["ayah_init"],
+                ayah_final=range_data["ayah_final"],
+            )
+        else:
+            resolved_ranges = resolvePages.pagesToSurah(
+                range_data["page_init"],
+                range_data["page_final"],
+            )
+            for resolved in resolved_ranges:
+                QuranRange.objects.create(
+                    log=log,
+                    passed=passed,
+                    log_type=log_type,
+                    surah=resolved["surah"],
+                    ayah_init=resolved["ayah_init"],
+                    ayah_final=resolved["ayah_final"],
+                )
+
 
 class CreateLogSerializer(serializers.Serializer):
-
     student_id = serializers.IntegerField()
     class_id = serializers.IntegerField()
-    behavior = serializers.IntegerField(min_value=1, max_value=5, default=5)
-    attendance = serializers.IntegerField(min_value=0, max_value=2, default=0)  # 0 - Present   1-Absent    2- Excused Absence
+    behavior = serializers.IntegerField(min_value=1, max_value=5, required=False, allow_null=True)
+    attendance = serializers.IntegerField(min_value=0, max_value=2, default=0)
     comments = serializers.CharField(required=False, allow_blank=True, default="")
-    date = serializers.DateField(default=datetime.date.today)
-    ranges = QuranRangeSerializer(many=True)
+    date = serializers.DateField(default=timezone.localdate)
+    ranges = QuranRangeSerializer(many=True, required=False, default=list)
 
     def create(self, validated_data):
-        ranges_data = validated_data.pop("ranges")
+        ranges_data = validated_data.pop("ranges", [])
+        student = get_object_or_404(User, id=validated_data["student_id"])
+        classroom = get_object_or_404(Class, class_id=validated_data["class_id"])
+        log_date = validated_data["date"]
 
-        student = User.objects.get(id=validated_data["student_id"])
-        classroom = Class.objects.get(class_id=validated_data["class_id"])
-
-        # Atomic so a resolve_pages() failure (or any range-creation failure)
-        # rolls back the Log too — never leaves a Log with only some of its
-        # ranges saved.
         with transaction.atomic():
+            # Replace any existing log for (student, logged_by, date) on collision.
+            Log.objects.filter(
+                student=student,
+                logged_by=classroom,
+                date=log_date,
+            ).delete()
+
             log = Log.objects.create(
                 student=student,
                 logged_by=classroom,
                 comments=validated_data.get("comments", ""),
-                date=validated_data["date"],
+                date=log_date,
                 behavior=validated_data.get("behavior", None),
                 attendance=validated_data.get("attendance", 0),
             )
+            _create_ranges_for_log(log, ranges_data)
 
-            for range_data in ranges_data:
-                passed = range_data.get("passed", None)
-                log_type = range_data.get("log_type", None)
-
-                if range_data["input_type"] == "ayah":
-                    QuranRange.objects.create(
-                        log=log,
-                        passed=passed,
-                        log_type=log_type,
-                        surah=range_data["surah"],
-                        ayah_init=range_data["ayah_init"],
-                        ayah_final=range_data["ayah_final"],
-                    )
-                else:  # "page"
-                    # Serializer-level validation already guarantees 1-604
-                    # and page_final >= page_init, so resolve_pages() here
-                    # is only ever called with an in-range, valid input.
-                    resolved_ranges = resolvePages.pagesToSurah(
-                        range_data["page_init"],
-                        range_data["page_final"],
-                    )
-                    for resolved in resolved_ranges:
-                        QuranRange.objects.create(
-                            log=log,
-                            passed=passed,
-                            log_type=log_type,
-                            surah=resolved["surah"],
-                            ayah_init=resolved["ayah_init"],
-                            ayah_final=resolved["ayah_final"],
-                        )
         return log
     
       

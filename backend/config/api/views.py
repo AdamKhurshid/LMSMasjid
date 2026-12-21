@@ -81,7 +81,8 @@ class StudentListView(APIView):
 
         serializer = StudentSerializer(students, many=True)
         return Response(serializer.data)
-        
+
+
 class CreateLogView(generics.CreateAPIView):
     serializer_class = CreateLogSerializer
 
@@ -91,37 +92,96 @@ class CreateLogView(generics.CreateAPIView):
         log = serializer.save()
         return Response({"id": log.log_id}, status=status.HTTP_201_CREATED)
 
+class ClassLogsView(generics.ListAPIView):
+    serializer_class = CreateLogSerializer
+
+    def get_queryset(self):
+        class_id = self.kwargs["class_id"]
+        date_str = self.request.query_params.get("date")
+        target_date = (
+            datetime.date.fromisoformat(date_str)
+            if date_str
+            else timezone.localdate()
+        )
+        return (
+            Log.objects.filter(logged_by_id=class_id, date=target_date)
+            .prefetch_related("ranges")
+            .order_by("student_id", "-log_id")
+        )
+
+    def list(self, request, *args, **kwargs):
+        queryset = self.get_queryset()
+        payload = [
+            {
+                "log_id": log.log_id,
+                "student_id": log.student_id,
+                "class_id": log.logged_by_id,
+                "date": log.date.isoformat(),
+                "attendance": log.attendance,
+                "behavior": log.behavior,
+                "comments": log.comments or "",
+                "ranges": QuranRangeSerializer(log.ranges.all(), many=True).data,
+            }
+            for log in queryset
+        ]
+        return Response(payload, status=status.HTTP_200_OK)
+
 class UpdateLogView(generics.GenericAPIView):
     serializer_class = CreateLogSerializer
 
     def get_object(self):
-        return get_object_or_404(
-            Log,
-            log_id = self.request.data.get('log_id')
-        )
+        return get_object_or_404(Log, log_id=self.request.data.get("log_id"))
 
     def post(self, request, *args, **kwargs):
         instance = self.get_object()
-        
-        if request.data.get('attendance') == 0:
-            instance.surah = request.data.get('surah')
-            instance.ayah_init = request.data.get('starting_ayah')
-            instance.ayah_final = request.data.get('ending_ayah')
-            instance.passed = request.data.get('passed')
-            instance.comments = request.data.get('comments')
-            instance.behavior = request.data.get('behavior')
-            instance.attendance = request.data.get('attendance')
-            instance.save()
+
+        if "attendance" in request.data and request.data["attendance"] is not None:
+            instance.attendance = int(request.data["attendance"])
+
+        if "behavior" in request.data:
+            instance.behavior = request.data.get("behavior")
+
+        if "comments" in request.data:
+            instance.comments = request.data.get("comments") or ""
+
+        ranges_data = request.data.get("ranges")
+        if ranges_data is not None:
+            range_serializer = QuranRangeSerializer(data=ranges_data, many=True)
+            range_serializer.is_valid(raise_exception=True)
+
+            with transaction.atomic():
+                instance.save()
+                # Replace draft ranges only when ranges are explicitly sent
+                QuranRange.objects.filter(log=instance).delete()
+                for range_data in range_serializer.validated_data:
+                    passed = range_data.get("passed", None)
+                    log_type = range_data.get("log_type", None)
+                    if range_data["input_type"] == "ayah":
+                        QuranRange.objects.create(
+                            log=instance,
+                            passed=passed,
+                            log_type=log_type,
+                            surah=range_data["surah"],
+                            ayah_init=range_data["ayah_init"],
+                            ayah_final=range_data["ayah_final"],
+                        )
+                    else:
+                        resolved_ranges = resolvePages.pagesToSurah(
+                            range_data["page_init"],
+                            range_data["page_final"],
+                        )
+                        for resolved in resolved_ranges:
+                            QuranRange.objects.create(
+                                log=instance,
+                                passed=passed,
+                                log_type=log_type,
+                                surah=resolved["surah"],
+                                ayah_init=resolved["ayah_init"],
+                                ayah_final=resolved["ayah_final"],
+                            )
         else:
-            instance.surah = None
-            instance.ayah_init =  None
-            instance.ayah_final =  None
-            instance.passed = None
-            instance.comments = ""
-            instance.behavior = None
-            instance.attendance = request.data.get('attendance')
             instance.save()
-        
+
         return Response({"id": instance.log_id}, status=status.HTTP_200_OK)
 
 
@@ -216,52 +276,91 @@ class CustomRangeReportDocxView(APIView):
         content, filename = build_custom_range_report(student, classroom, start_date, end_date)
         return _docx_response(content, filename)
 
+def _serialize_range(range_obj):
+    return {
+        "surah": range_obj.surah,
+        "ayah_init": range_obj.ayah_init,
+        "ayah_final": range_obj.ayah_final,
+        "passed": range_obj.passed,
+        "log_type": LOG_TYPE_MAP.get(range_obj.log_type, "unknown"),
+    }
+
 
 class GetLogsView(generics.GenericAPIView):
     def get(self, request, *args, **kwargs):
-        class_id = request.query_params.get('class_id')
+        class_id = request.query_params.get("class_id")
         if not class_id:
             return Response({"error": "class_id is required"}, status=status.HTTP_400_BAD_REQUEST)
 
-        logs = Log.objects.filter(logged_by_id=class_id).select_related('student')
-        ranges = QuranRange.objects.filter(log__in=logs).select_related('log')
-        sortedRanges = {}
+        date_str = request.query_params.get("date")
+        logs_qs = Log.objects.filter(logged_by_id=class_id).select_related("student")
+        if date_str:
+            logs_qs = logs_qs.filter(date=datetime.date.fromisoformat(date_str))
 
-        for log in logs:
-            log_id = log.log_id
-            if log_id not in sortedRanges:
-                sortedRanges[log_id] = []
-        
-        for range in ranges:
-            sortedRanges[range.log_id].append({
-                "surah": range.surah,
-                "ayah_init": range.ayah_init,
-                "ayah_final": range.ayah_final,
-                "passed": range.passed,
-                "log_type": LOG_TYPE_MAP.get(range.log_type, "unknown"),
-                })
-        
+        logs = list(logs_qs)
+        ranges = QuranRange.objects.filter(log__in=logs).select_related("log")
+
+        sorted_ranges = {log.log_id: [] for log in logs}
+        for r in ranges:
+            sorted_ranges[r.log_id].append(_serialize_range(r))
+
         result = {}
         for log in logs:
             student_id = log.student_id
-            if student_id not in result:
-                result[student_id] = []
+            result.setdefault(student_id, [])
             if log.attendance == 0:
                 result[student_id].append({
                     "id": log.log_id,
+                    "log_id": log.log_id,
                     "date": log.date.isoformat(),
+                    "attendance": 0,
                     "behavior": log.behavior,
-                    "comments": log.comments,
-                    "ranges": sortedRanges.get(log.log_id, []),
+                    "comments": log.comments or "",
+                    "ranges": sorted_ranges.get(log.log_id, []),
                 })
             else:
                 result[student_id].append({
                     "id": log.log_id,
+                    "log_id": log.log_id,
                     "date": log.date.isoformat(),
                     "attendance": log.attendance,
                 })
 
         return Response(result, status=status.HTTP_200_OK)
+
+
+class ClassLogsView(generics.GenericAPIView):
+    """Returns a flat list of logs for a class on ?date=YYYY-MM-DD (defaults to today)."""
+
+    def get(self, request, class_id, *args, **kwargs):
+        date_str = request.query_params.get("date")
+        target_date = (
+            datetime.date.fromisoformat(date_str)
+            if date_str
+            else timezone.localdate()
+        )
+
+        logs = list(
+            Log.objects.filter(logged_by_id=class_id, date=target_date)
+            .prefetch_related("ranges")
+            .order_by("student_id", "-log_id")
+        )
+
+        payload = [
+            {
+                "id": log.log_id,
+                "log_id": log.log_id,
+                "student_id": log.student_id,
+                "class_id": log.logged_by_id,
+                "date": log.date.isoformat(),
+                "attendance": log.attendance,
+                "behavior": log.behavior,
+                "comments": log.comments or "",
+                "ranges": [_serialize_range(r) for r in log.ranges.all()],
+            }
+            for log in logs
+        ]
+        return Response(payload, status=status.HTTP_200_OK)
 
 class CreateClassAccounts(APIView):
      def post(self, request): 

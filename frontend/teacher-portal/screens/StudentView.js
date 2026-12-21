@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  Alert,
   Modal,
   Pressable,
   ScrollView,
@@ -11,58 +12,27 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 
-import { AddLogForm }      from '../components/AddLogForm';
+import { AddLogForm, TodayLogStatusCard } from '../components/AddLogForm';
 import { ReportGenerator } from '../components/ReportGenerator';
-import { brand }           from '../constants/brand';
+import { brand } from '../constants/brand';
 import { colors, fonts, radii, shadow, spacing } from '../constants/theme';
-import { quranSurahs }     from '../data/quran'; // CHANGED: backend only sends numeric `surah`, so we resolve names locally.
-import api from '../api.js'; 
-import AsyncStorage from '@react-native-async-storage/async-storage';
-const API_URL = process.env.EXPO_PUBLIC_BASE_URL;
-// ---------------------------------------------------------------------------
-// Mock data
-// ---------------------------------------------------------------------------
-const TODAY = new Date().toISOString().split('T')[0];
+import { quranSurahs } from '../data/quran';
+import api from '../api.js';
 
-// ---------------------------------------------------------------------------
-// CHANGED: Helpers rebuilt for the new backend log/range model.
-//
-// A student can now have MULTIPLE Log rows on the same date, and each
-// "present" Log carries a `ranges` array (each range = one surah/ayah span
-// with its own `log_type` + `passed` flag). An "absent" Log (attendance !=
-// 0) has NO `ranges` key at all — instead it only carries `attendance`
-// (1 = Absent, 2 = Excused Absence). We use the presence of `ranges` vs
-// `attendance` as the source of truth for which kind of log we're looking
-// at, since that's exactly how GetLogsView shapes each entry.
-// ---------------------------------------------------------------------------
-const LOG_TYPE_LABELS = { memorization: 'Memorization', review: 'Review' };
-
-function isPresentLog(log) {
-  return !!log && Array.isArray(log.ranges);
-}
-function isAbsentLog(log) {
-  return !!log && log.attendance !== undefined && log.attendance !== null && log.attendance !== 0;
-}
-function getLogsForDate(logs, date) {
-  return logs.filter(l => l.date === date);
-}
-function surahName(number) {
-  return quranSurahs.find(s => s.number === number)?.name ?? `Surah ${number}`;
+function getLocalIsoDate() {
+  const now = new Date();
+  const offsetMs = now.getTimezoneOffset() * 60 * 1000;
+  return new Date(now.getTime() - offsetMs).toISOString().slice(0, 10);
 }
 
-// Flattens every range across a set of logs into one list, tagging each
-// range with the id/date of the Log it came from. We need `logId` because
-// there's no separate id per-range from the API — edit/delete still act on
-// the whole Log, so every range rendered from that Log points back to it.
-function flattenRanges(logs) {
-  return logs.flatMap(log =>
-    (log.ranges ?? []).map(range => ({ ...range, logId: log.id, date: log.date }))
-  );
-}
-
-// ---------------------------------------------------------------------------
-// Sub-components
-// ---------------------------------------------------------------------------
+const LOG_TYPE_LABELS = {
+  0: 'Reading',
+  1: 'Memorization',
+  2: 'Review',
+  reading: 'Reading',
+  memorization: 'Memorization',
+  review: 'Review',
+};
 
 const ATTENDANCE_LABELS = {
   0: 'Present',
@@ -70,23 +40,72 @@ const ATTENDANCE_LABELS = {
   2: 'Excused Absence',
 };
 
+const LOG_TYPE_TO_INT = {
+  reading: 0,
+  memorization: 1,
+  review: 2,
+  0: 0,
+  1: 1,
+  2: 2,
+};
+
+function isPresentLog(log) {
+  return !!log && (log.attendance === undefined || log.attendance === null || log.attendance === 0);
+}
+
+function isAbsentLog(log) {
+  return !!log && log.attendance !== undefined && log.attendance !== null && log.attendance !== 0;
+}
+
+function getLogsForDate(logs, date) {
+  return logs.filter(l => l.date === date);
+}
+
+function surahName(number) {
+  return quranSurahs.find(s => s.number === number)?.name ?? `Surah ${number}`;
+}
+
+function flattenRanges(logs) {
+  return logs.flatMap(log =>
+    (log.ranges ?? []).map(range => ({
+      ...range,
+      logId: log.id ?? log.log_id,
+      date: log.date,
+    }))
+  );
+}
+
+function toAttendanceCode(attendance) {
+  if (attendance === 1 || attendance === 'Absent') return 1;
+  if (attendance === 2 || attendance === 'Excused Absence' || attendance === 'Excused') return 2;
+  return 0;
+}
+
+function toRangeWritePayload(range) {
+  const logType = LOG_TYPE_TO_INT[range.log_type] ?? 1;
+  if (range.input_type === 'page') {
+    return {
+      input_type: 'page',
+      log_type: logType,
+      passed: Boolean(range.passed),
+      page_init: Number(range.page_init),
+      page_final: Number(range.page_final),
+    };
+  }
+  return {
+    input_type: 'ayah',
+    log_type: logType,
+    passed: Boolean(range.passed),
+    surah: Number(range.surah),
+    ayah_init: Number(range.ayah_init),
+    ayah_final: Number(range.ayah_final),
+  };
+}
+
 // ---------------------------------------------------------------------------
-// CHANGED: New dashboard panel replacing LogDetailView/DetailRow.
-//
-// Renders a set of already-flattened ranges (see `flattenRanges`), grouped
-// by session type (Memorization / Review) — matching the "Review" /
-// "Memorization" grouped-card look from the reference screenshot. Each range
-// row shows the surah + Pass/Fail badge + edit/delete, same as the photo.
-//
-// `highlighted` gives the section the bronze/cream "brand" treatment (used
-// for "Today's Ranges"); without it, the section uses a plain surface
-// (used for "Recent Ranges") so the two are visually distinct at a glance.
-// Edit/Delete still operate on the whole Log a range came from — there's no
-// separate per-range id from the API — so pressing either on any range
-// inside the same Log has the same effect on that Log.
+// Sub-components
 // ---------------------------------------------------------------------------
 function RangeGroupSection({ title, ranges, highlighted = false, onEditRange, onDeleteRange }) {
-  // Group ranges by log_type, preserving the order each type first appears in.
   const groups = [];
   const groupsByType = {};
   ranges.forEach(range => {
@@ -114,7 +133,7 @@ function RangeGroupSection({ title, ranges, highlighted = false, onEditRange, on
               style={[styles.rangeItemRow, idx === group.items.length - 1 && { borderBottomWidth: 0 }]}
             >
               <Text style={styles.rangeItemText} numberOfLines={1}>
-                {surahName(range.surah)}
+                {surahName(range.surah)} · {range.ayah_init}–{range.ayah_final}
               </Text>
               <View style={styles.rangeItemActions}>
                 <View style={[
@@ -143,217 +162,183 @@ function RangeGroupSection({ title, ranges, highlighted = false, onEditRange, on
   );
 }
 
-function DotLegend() {
-  return (
-    <View style={styles.legend}>
-      <View style={[styles.legendDot, { backgroundColor: colors.success }]} />
-        <Text style={styles.legendText}>Logged today</Text>
-      <View style={styles.legendItem}>
-        <View style={[styles.legendDot, { backgroundColor: colors.accent }]} />
-        <Text style={styles.legendText}>Needs log</Text>
-      </View>
-    </View>
-  );
-}
-
 // ---------------------------------------------------------------------------
 // Main screen
 // ---------------------------------------------------------------------------
 export default function AddLogScreen({ navigation, route }) {
-  const { course, student} = route.params ?? {};
-  const className = course?.title;
-  // All logs keyed by studentId — in real app, fetched per student on select.
+  const {
+    course,
+    student,
+    date,
+    existingTodayLog: routeTodayLog = null,
+    skipAttendanceStep: routeSkipAttendance = false,
+  } = route.params ?? {};
+
+  const classId = course?.class_id ?? course?.id;
+  const className = course?.title ?? course?.name ?? course?.class_name ?? 'Class';
+  const targetDate = date ?? getLocalIsoDate();
+
   const [allLogs, setAllLogs] = useState({});
-  //const [selectedId,   setSelectedId]   = useState(MOCK_STUDENTS[0].id);
-  const [selectedId, setSelectedId] = useState(student.id);
-  const [isEditing,    setIsEditing]     = useState(false);
+  const [selectedId] = useState(student?.id);
   const [viewingHistory, setViewingHistory] = useState(false);
-  const [viewingReport, setViewingReport]   = useState(false);
-  const [addingLog, setAddingLog] = useState(false);
-  const [editingLogId, setEditingLogId] = useState(null); // id of the historical log currently being edited, or null
+  const [viewingReport, setViewingReport] = useState(false);
+  const [editingLogId, setEditingLogId] = useState(null);
 
-  const studentLogs     = allLogs[selectedId] ?? [];
+  const studentLogs = allLogs[selectedId] ?? [];
+  const fetchedTodayLogs = getLogsForDate(studentLogs, targetDate);
 
-  // CHANGED: a day can now hold MULTIPLE Log rows, so we work with an array
-  // of today's logs rather than a single one.
-  const todayLogs        = getLogsForDate(studentLogs, TODAY);
-  const todayPresentLogs = todayLogs.filter(isPresentLog);
-  const editingLog        = editingLogId ? studentLogs.find(l => l.id === editingLogId) ?? null : null;
+  // Use fetched log if available, falling back to the route param passed from StudentViewScreen
+  const primaryTodayLog =
+    fetchedTodayLogs[0] ??
+    (routeTodayLog && routeTodayLog.date === targetDate ? routeTodayLog : null);
 
-  // CHANGED: "attended today" now means at least one present-type log exists
-  // for today (i.e. it has a `ranges` array). This replaces the old
-  // isTodayAbsent flag with its inverse, since presence, not absence, is the
-  // dashboard's default state now.
-  const isAttendedToday = todayPresentLogs.length > 0;
+  const effectiveTodayLogs = primaryTodayLog ? [primaryTodayLog] : [];
+  const todayPresentLogs = effectiveTodayLogs.filter(isPresentLog);
 
-  // Show the full form when: not attended yet today (nothing logged, or a
-  // rest/absence day), OR the teacher clicked Edit on a history row, OR the
-  // teacher tapped "Add Log" to record another session for today.
-  const showForm = !isAttendedToday || !!editingLogId || addingLog;
+  // A partial log is created when Attendance marks a student "Present" with 0 ranges yet
+  const isPartialTodayLog =
+    Boolean(primaryTodayLog) &&
+    isPresentLog(primaryTodayLog) &&
+    (primaryTodayLog.ranges?.length ?? 0) === 0;
 
-  // Ranges logged today, for the highlighted "Today's Ranges" panel — hidden
-  // entirely by the caller when this is empty (nothing read today yet).
+  const hasTodayLog = Boolean(primaryTodayLog);
+
+  // Open the form automatically when:
+  // 1) No log exists for today yet (creates today's log), OR
+  // 2) Today's log is a partial Present log with no ranges yet (completes today's log), OR
+  // 3) Teacher explicitly tapped Edit on today's log or a history entry.
+  const showForm = !hasTodayLog || isPartialTodayLog || Boolean(editingLogId);
+
+  const activeEditLogId =
+    editingLogId ??
+    (isPartialTodayLog ? (primaryTodayLog?.id ?? primaryTodayLog?.log_id) : null);
+
+  const editingLog = activeEditLogId
+    ? studentLogs.find(l => (l.id ?? l.log_id) === activeEditLogId) ??
+      (primaryTodayLog && (primaryTodayLog.id ?? primaryTodayLog.log_id) === activeEditLogId
+        ? primaryTodayLog
+        : null)
+    : null;
+
   const todaysRanges = flattenRanges(todayPresentLogs);
 
-  // CHANGED: "Recent Ranges" = the 4 most recent individual ranges from
-  // PRIOR days (today excluded), most-recent-day-first.
   const recentRanges = flattenRanges(
     studentLogs
-      .filter(l => l.date !== TODAY && isPresentLog(l))
+      .filter(l => l.date !== targetDate && isPresentLog(l))
       .sort((a, b) => (a.date < b.date ? 1 : -1))
   ).slice(0, 4);
 
-  //Load Students
-
-  const selectedStudent = student
+  const selectedStudent = student;
+  const studentDisplayName = selectedStudent?.first_name
+    ? `${selectedStudent.first_name} ${selectedStudent.last_name ?? ''}`.trim()
+    : selectedStudent?.name ?? 'Student';
 
   const fetchLogs = useCallback(async () => {
+    if (!classId) return;
     try {
-      const response = await api.get(`/get_logs/?class_id=${course.id}`);
-      setAllLogs(response.data);
+      const response = await api.get('/get_logs/', {
+        params: { class_id: classId },
+      });
+      setAllLogs(response.data ?? {});
     } catch (error) {
       console.error(error);
     }
-  }, [course.id]);
+  }, [classId]);
 
   useEffect(() => {
     fetchLogs();
   }, [fetchLogs]);
 
-  function handleSelectStudent(id) {
-    setSelectedId(id);
-    setIsEditing(false);   // reset edit state when switching students
-    setViewingHistory(false);
-    setAddingLog(false);
-    setEditingLogId(null);
-    // NOTE: removed a call to `setReportExpanded(false)` here — that setter/state
-    // was never actually declared anywhere in this file, so it would have
-    // thrown a ReferenceError the first time a student was selected.
-  }
-
-async function handleAddLog(newLog) {
-  const payload = {
-    student_id: selectedId,
-    class_id: course.id,
-    // CHANGED: AddLogForm submits its notes field as `assignments`, not
-    // `comments` — this was silently sending an empty string before.
-    comments: newLog.assignments ?? '',
-    behavior: newLog.behavior,
-    date: TODAY,
-    attendance: newLog.attendance === 'Absent' ? 1 : (newLog.attendance === 'Excused Absence' ? 2 : 0),
-    ranges: newLog.ranges,
-  };
-  
-  const response = await fetch(`${API_URL}/create_log/`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-
-  if (!response.ok) {
-    console.error('Failed to create log', await response.text());
-    return;
-  }
-
-  // Re-fetch from the backend instead of hand-building the new entry from
-  // `newLog.ranges` — that raw, just-submitted data never has a `surah` for
-  // page-based ranges (the page→surah/ayah conversion only happens
-  // server-side), which is exactly what was causing "Surah undefined" for
-  // page logs. Re-fetching guarantees local state always matches what the
-  // backend actually stored, for both ayah- and page-based ranges.
-  await fetchLogs();
-
-  setIsEditing(false);
-  setViewingHistory(false);
-  setAddingLog(false);
-
-}
-
-  // Edit Log handler — now takes the specific logId being edited (from the history row),
-  // rather than assuming it's always today's log.
-  //
-  // NOT CHANGED / KNOWN ISSUE: this still builds a single-surah/single-grade
-  // payload (`surah`, `starting_ayah`, `passed`, `log_type`...), which no
-  // longer matches the multi-range model used everywhere else in this file.
-  // I didn't touch it because the `update_log` endpoint's new multi-range
-  // contract wasn't part of what was shared — this needs its own pass (most
-  // likely accepting a `ranges` array like `create_log` does) once that's
-  // defined, otherwise editing a historical log will send the wrong shape.
-  async function handleUpdateLog(logId, updatedFields) {
-    const logTypeMap = {
-      'memorization': 1,
-      'review': 2,
-      'reading': 0,
+  const normalizedInitialData = useMemo(() => {
+    if (!editingLog) return undefined;
+    return {
+      id: editingLog.id ?? editingLog.log_id,
+      log_id: editingLog.log_id ?? editingLog.id,
+      attendance: isAbsentLog(editingLog)
+        ? ATTENDANCE_LABELS[editingLog.attendance] ?? 'Absent'
+        : 'Present',
+      behavior: editingLog.behavior ?? 5,
+      comments: editingLog.comments ?? '',
+      ranges: (editingLog.ranges ?? []).map(r => ({
+        input_type: 'ayah',
+        ...r,
+        log_type: LOG_TYPE_TO_INT[r.log_type] ?? 1,
+        surahName: surahName(r.surah),
+      })),
     };
+  }, [editingLog]);
 
-    const payload = {
-      log_id: logId,
-      student_id: selectedId,
-      class_id: course.id,
-      surah: updatedFields.surah,
-      starting_ayah: updatedFields.ayahStart,
-      ending_ayah: updatedFields.ayahEnd,
-      passed: updatedFields.grade === 'pass',
-      comments: updatedFields.comments ?? '',
-      behavior: updatedFields.behavior,
-      log_type: logTypeMap[updatedFields.type],
-      attendance: updatedFields.attendance === 'Absent' ? 1 : (updatedFields.attendance === 'Excused Absence' ? 2 : 0),
-    };
-
-    const token = await AsyncStorage.getItem('authToken');
-
-    const response = await fetch(`${API_URL}/api/update_log/`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify(payload),
-    });
-
-    if (!response.ok) {
-      console.error('Failed to update log', await response.text());
+  async function handleAddLog(newLog) {
+    // Hard guard: if a log already exists for today, update it instead of creating a duplicate
+    if (hasTodayLog) {
+      const existingId = primaryTodayLog?.id ?? primaryTodayLog?.log_id;
+      if (existingId) {
+        await handleUpdateLog(existingId, newLog);
+      }
       return;
     }
 
-    setAllLogs(prev => ({
-      ...prev,
-      [selectedId]: (prev[selectedId] ?? []).map(l =>
-        l.id === logId ? { ...l, ...updatedFields } : l),
-    }));
-    setIsEditing(false);
-    setEditingLogId(null);
-    setViewingHistory(false);
+    const attendanceCode = toAttendanceCode(newLog.attendance);
+    const payload = {
+      student_id: selectedId,
+      class_id: classId,
+      comments: newLog.comments ?? newLog.assignments ?? '',
+      behavior: attendanceCode === 0 ? (newLog.behavior ?? 5) : null,
+      date: targetDate,
+      attendance: attendanceCode,
+      ranges: attendanceCode === 0 ? (newLog.ranges ?? []).map(toRangeWritePayload) : [],
+    };
+
+    try {
+      await api.post('/create_log/', payload);
+      await fetchLogs();
+      setEditingLogId(null);
+      setViewingHistory(false);
+      Alert.alert('Saved', 'Log created successfully.');
+    } catch (error) {
+      console.error('Failed to create log', error);
+      Alert.alert('Error', 'Could not create log.');
+    }
+  }
+
+  async function handleUpdateLog(logId, updatedFields) {
+    const attendanceCode = toAttendanceCode(updatedFields.attendance);
+    const payload = {
+      log_id: logId,
+      attendance: attendanceCode,
+      behavior: attendanceCode === 0 ? (updatedFields.behavior ?? 5) : null,
+      comments: updatedFields.comments ?? updatedFields.assignments ?? '',
+      ranges: attendanceCode === 0 ? (updatedFields.ranges ?? []).map(toRangeWritePayload) : [],
+    };
+
+    try {
+      await api.post('/update_log/', payload);
+      await fetchLogs();
+      setEditingLogId(null);
+      setViewingHistory(false);
+      Alert.alert('Saved', 'Log updated successfully.');
+    } catch (error) {
+      console.error('Failed to update log', error);
+      Alert.alert('Error', 'Could not update log.');
+    }
   }
 
   async function handleDeleteLog(logId) {
     try {
-      const token = await AsyncStorage.getItem('authToken');
-
-      const response = await fetch(`${API_URL}/api/delete_log/`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({ log_id: logId }),
-      });
-
-      if (!response.ok) {
-        console.error('Failed to delete log', await response.text());
-        return;
-      }
-
+      await api.post('/delete_log/', { log_id: logId });
       setAllLogs(prev => ({
         ...prev,
-        [selectedId]: (prev[selectedId] ?? []).filter(l => l.id !== logId),
+        [selectedId]: (prev[selectedId] ?? []).filter(l => (l.id ?? l.log_id) !== logId),
       }));
+      if (editingLogId === logId) {
+        setEditingLogId(null);
+      }
     } catch (error) {
       console.error(error);
+      Alert.alert('Error', 'Could not delete log.');
     }
   }
 
- 
   return (
     <SafeAreaView style={styles.safe} edges={['top', 'bottom', 'left', 'right']}>
       {/* Top bar */}
@@ -369,7 +354,7 @@ async function handleAddLog(newLog) {
         </Pressable>
         <View style={styles.topBarCenter}>
           <Text style={styles.topBarTitle} numberOfLines={1}>Daily Logs</Text>
-          <Text style={styles.topBarSub}   numberOfLines={1}>{className}</Text>
+          <Text style={styles.topBarSub} numberOfLines={1}>{className}</Text>
         </View>
         <View style={styles.headerBadge}>
           <Ionicons name="book-outline" size={13} color={colors.primaryDark} />
@@ -383,33 +368,24 @@ async function handleAddLog(newLog) {
         showsVerticalScrollIndicator={false}
       >
         <View>
-          <Text style={styles.h2}>{course?.title}</Text>
+          <Text style={styles.h2}>{course?.title ?? course?.name ?? className}</Text>
         </View>
 
-        {/* ── SECTION 2: Log panel ── */}
+        {/* ── Log panel header ── */}
         <View style={styles.sectionHeader}>
           <View style={{ flex: 1, marginRight: spacing.sm }}>
-            <Text style={styles.h2}>
-              {selectedStudent?.first_name 
-                ? `${selectedStudent.first_name} ${selectedStudent.last_name}` 
-                : selectedStudent?.name}
-            </Text>
+            <Text style={styles.h2}>{studentDisplayName}</Text>
 
             <Text style={styles.subtext}>
               {showForm
                 ? editingLogId
-                  ? `Editing log from ${editingLog?.date ?? ''}`
-                  : addingLog
-                    ? 'Adding a new log'
+                  ? `Editing log from ${editingLog?.date ?? targetDate}`
+                  : isPartialTodayLog
+                    ? 'Attendance marked Present — complete recitation ranges'
                     : 'No log yet — record now'
                 : "Today's session"}
             </Text>
 
-            {/* CHANGED: Generate Report + View Log History are now always visible
-                at the top of the page, regardless of form/dashboard state —
-                previously "Report" only showed when !showForm, and history was
-                only reachable from inside LogDetailView. Both still just open
-                their existing modals — no change to what they do. */}
             <View style={styles.inlineButtonRow}>
               <TouchableOpacity
                 style={styles.inlineRowBtn}
@@ -438,53 +414,48 @@ async function handleAddLog(newLog) {
               </TouchableOpacity>
             </View>
           </View>
-          
-          {/* {!showForm && (
-            <View style={styles.loggedBadge}>
-              <MaterialCommunityIcons name="check" size={12} color={colors.success} />
-              <Text style={styles.loggedBadgeText}>Logged</Text>
-            </View>
-          )} */}
         </View>
+
+        {/* Status card — explicitly shows Absent / Excused / Present for today */}
+        <TodayLogStatusCard
+          logs={effectiveTodayLogs}
+          todayIsoDate={targetDate}
+          onPressLog={log => setEditingLogId(log.id ?? log.log_id)}
+        />
 
         {showForm ? (
           <View style={styles.panelCard}>
             <AddLogForm
-              onSubmit={editingLogId ? (fields) => handleUpdateLog(editingLogId, fields) : handleAddLog}
-              // CHANGED: skip the attendance step only when we're adding an
-              // extra log for a day that's already attended — matches
-              // isAttendedToday instead of the old single-todayLog check.
-              skipAttendanceStep={isAttendedToday && addingLog}
-              // CHANGED: initialData now maps straight to the multi-range shape
-              // AddLogForm actually expects (`ranges`), instead of the old
-              // single surah/ayahStart/ayahEnd/type/grade fields which no
-              // longer exist on a fetched log.
-              initialData={editingLog ? {
-                attendance:  isAbsentLog(editingLog) ? ATTENDANCE_LABELS[editingLog.attendance] : 'Present',
-                behavior:    editingLog.behavior,
-                assignments: editingLog.comments,
-                ranges: (editingLog.ranges ?? []).map(r => ({ ...r, surahName: surahName(r.surah) })),
-              } : undefined}
+              key={activeEditLogId ?? `new-${targetDate}`}
+              existingTodayLog={primaryTodayLog}
+              todayLogs={effectiveTodayLogs}
+              todayIsoDate={targetDate}
+              initialData={normalizedInitialData}
+              skipAttendanceStep={isPartialTodayLog || (routeSkipAttendance && !hasTodayLog)}
+              onRequestEditTodayLog={log => setEditingLogId(log.id ?? log.log_id)}
+              onSubmit={fields =>
+                activeEditLogId
+                  ? handleUpdateLog(activeEditLogId, fields)
+                  : handleAddLog(fields)
+              }
             />
           </View>
         ) : (
-          // ── CHANGED: New landing dashboard for an attended day ──
-          // Replaces LogDetailView. "Add Log" sits at the top (creates a
-          // brand-new Log row per your answer), followed by the highlighted
-          // "Today's Ranges" panel (hidden entirely if empty) and the plain
-          // "Recent Ranges" panel (up to 4 ranges from prior days).
           <View>
             <TouchableOpacity
               style={[styles.inlineRowBtn, { marginBottom: spacing.lg }]}
-              onPress={() => setAddingLog(true)}
+              onPress={() => {
+                const existingId = primaryTodayLog?.id ?? primaryTodayLog?.log_id;
+                if (existingId) setEditingLogId(existingId);
+              }}
             >
-              <MaterialCommunityIcons
-                name="plus"
+              <Ionicons
+                name="pencil-outline"
                 size={16}
                 color={colors.textOnPrimary}
                 style={{ marginRight: spacing.xs }}
               />
-              <Text style={styles.inlineRowBtnText}>Add Log</Text>
+              <Text style={styles.inlineRowBtnText}>Edit Today&apos;s Log</Text>
             </TouchableOpacity>
 
             {todaysRanges.length > 0 && (
@@ -492,8 +463,8 @@ async function handleAddLog(newLog) {
                 title="Today's Ranges"
                 ranges={todaysRanges}
                 highlighted
-                onEditRange={(logId) => { setEditingLogId(logId); setAddingLog(false); }}
-                onDeleteRange={(logId) => handleDeleteLog(logId)}
+                onEditRange={logId => setEditingLogId(logId)}
+                onDeleteRange={handleDeleteLog}
               />
             )}
 
@@ -501,20 +472,17 @@ async function handleAddLog(newLog) {
               <RangeGroupSection
                 title="Recent Ranges"
                 ranges={recentRanges}
-                onEditRange={(logId) => { setEditingLogId(logId); setAddingLog(false); }}
-                onDeleteRange={(logId) => handleDeleteLog(logId)}
+                onEditRange={logId => setEditingLogId(logId)}
+                onDeleteRange={handleDeleteLog}
               />
             )}
           </View>
         )}
 
-        {(addingLog || editingLogId) && (
+        {editingLogId && (
           <TouchableOpacity
             style={styles.cancelAddBtn}
-            onPress={() => {
-              setAddingLog(false);
-              setEditingLogId(null);
-            }}
+            onPress={() => setEditingLogId(null)}
           >
             <Text style={styles.cancelAddBtnText}>Cancel</Text>
           </TouchableOpacity>
@@ -522,7 +490,7 @@ async function handleAddLog(newLog) {
 
         <View style={{ height: spacing.xxl }} />
       </ScrollView>
-      
+
       {/* Log history modal */}
       <Modal
         animationType="slide"
@@ -535,9 +503,9 @@ async function handleAddLog(newLog) {
             <View style={styles.modalHeader}>
               <View>
                 <Text style={styles.modalTitle}>Log History</Text>
-                <Text style={styles.modalSub}>{selectedStudent?.name}</Text>
+                <Text style={styles.modalSub}>{studentDisplayName}</Text>
               </View>
-              <TouchableOpacity 
+              <TouchableOpacity
                 onPress={() => setViewingHistory(false)}
                 style={styles.closeModalBtn}
               >
@@ -545,100 +513,99 @@ async function handleAddLog(newLog) {
               </TouchableOpacity>
             </View>
 
-            <ScrollView 
+            <ScrollView
               showsVerticalScrollIndicator={false}
               contentContainerStyle={{ paddingBottom: spacing.xl }}
             >
               {studentLogs.length === 0 ? (
                 <Text style={styles.emptyHistoryText}>No logs found for this student.</Text>
               ) : (
-                // CHANGED: sort newest-first for display, since the backend
-                // doesn't guarantee ordering and a day can now contain
-                // multiple Log rows.
                 [...studentLogs]
                   .sort((a, b) => (a.date < b.date ? 1 : -1))
-                  .map((log) => (
-                  <View key={log.id} style={styles.historyCard}>
-                    <View style={styles.historyCardHeader}>
-                      <Text style={styles.historyDate}>{log.date}</Text>
-                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm }}>
-                        {isAbsentLog(log) && (
-                          <View style={[styles.historyBadge, { backgroundColor: colors.dangerBg }]}>
-                            <Text style={[styles.historyBadgeText, { color: colors.danger }]}>
-                              {(ATTENDANCE_LABELS[log.attendance] ?? 'Absent').toUpperCase()}
-                            </Text>
+                  .map(log => {
+                    const logId = log.id ?? log.log_id;
+                    return (
+                      <View key={logId} style={styles.historyCard}>
+                        <View style={styles.historyCardHeader}>
+                          <Text style={styles.historyDate}>{log.date}</Text>
+                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm }}>
+                            {isAbsentLog(log) && (
+                              <View style={[styles.historyBadge, { backgroundColor: colors.dangerBg }]}>
+                                <Text style={[styles.historyBadgeText, { color: colors.danger }]}>
+                                  {(ATTENDANCE_LABELS[log.attendance] ?? 'Absent').toUpperCase()}
+                                </Text>
+                              </View>
+                            )}
+                            <TouchableOpacity
+                              onPress={() => {
+                                setEditingLogId(logId);
+                                setViewingHistory(false);
+                              }}
+                              hitSlop={8}
+                              accessibilityRole="button"
+                              accessibilityLabel="Edit log"
+                              style={styles.editLogBtn}
+                            >
+                              <Ionicons name="pencil-outline" size={18} color={colors.primary} />
+                            </TouchableOpacity>
+                            <TouchableOpacity
+                              onPress={() => handleDeleteLog(logId)}
+                              hitSlop={8}
+                              accessibilityRole="button"
+                              accessibilityLabel="Delete log"
+                              style={styles.deleteLogBtn}
+                            >
+                              <Ionicons name="trash-outline" size={18} color={colors.danger} />
+                            </TouchableOpacity>
+                          </View>
+                        </View>
+
+                        {isPresentLog(log) && (
+                          <View style={styles.historyCardBody}>
+                            {(log.ranges ?? []).map((range, idx) => (
+                              <View
+                                key={idx}
+                                style={{
+                                  flexDirection: 'row',
+                                  justifyContent: 'space-between',
+                                  alignItems: 'center',
+                                  marginBottom: spacing.xs,
+                                }}
+                              >
+                                <Text style={styles.historyMainText} numberOfLines={1}>
+                                  {surahName(range.surah)} · Ayahs {range.ayah_init}–{range.ayah_final}
+                                </Text>
+                                <View style={[
+                                  styles.historyBadge,
+                                  { backgroundColor: range.passed ? colors.successBg : colors.dangerBg },
+                                ]}>
+                                  <Text style={[
+                                    styles.historyBadgeText,
+                                    { color: range.passed ? colors.success : colors.danger },
+                                  ]}>
+                                    {LOG_TYPE_LABELS[range.log_type] ?? range.log_type} · {range.passed ? 'PASS' : 'FAIL'}
+                                  </Text>
+                                </View>
+                              </View>
+                            ))}
+                            <Text style={styles.historySubText}>Behavior: {log.behavior ?? '—'}/5</Text>
+                            {log.comments ? (
+                              <View style={styles.historyNotesBox}>
+                                <Text style={styles.historyNotesText}>{log.comments}</Text>
+                              </View>
+                            ) : null}
                           </View>
                         )}
-                        <TouchableOpacity
-                          onPress={() => {
-                            setEditingLogId(log.id);
-                            setAddingLog(false);
-                            setViewingHistory(false);
-                          }}
-                          hitSlop={8}
-                          accessibilityRole="button"
-                          accessibilityLabel="Edit log"
-                          style={styles.editLogBtn}
-                        >
-                          <Ionicons name="pencil-outline" size={18} color={colors.primary} />
-                        </TouchableOpacity>
-                        <TouchableOpacity
-                          onPress={() => handleDeleteLog(log.id)}
-                          hitSlop={8}
-                          accessibilityRole="button"
-                          accessibilityLabel="Delete log"
-                          style={styles.deleteLogBtn}
-                        >
-                          <Ionicons name="trash-outline" size={18} color={colors.danger} />
-                        </TouchableOpacity>
                       </View>
-                    </View>
-
-                    {isPresentLog(log) && (
-                      <View style={styles.historyCardBody}>
-                        {log.ranges.map((range, idx) => (
-                          <View
-                            key={idx}
-                            style={{
-                              flexDirection: 'row',
-                              justifyContent: 'space-between',
-                              alignItems: 'center',
-                              marginBottom: spacing.xs,
-                            }}
-                          >
-                            <Text style={styles.historyMainText} numberOfLines={1}>
-                              {surahName(range.surah)} · Ayahs {range.ayah_init}–{range.ayah_final}
-                            </Text>
-                            <View style={[
-                              styles.historyBadge,
-                              { backgroundColor: range.passed ? colors.successBg : colors.dangerBg },
-                            ]}>
-                              <Text style={[
-                                styles.historyBadgeText,
-                                { color: range.passed ? colors.success : colors.danger },
-                              ]}>
-                                {LOG_TYPE_LABELS[range.log_type] ?? range.log_type} · {range.passed ? 'PASS' : 'FAIL'}
-                              </Text>
-                            </View>
-                          </View>
-                        ))}
-                        <Text style={styles.historySubText}>Behavior: {log.behavior}/5</Text>
-                        {log.comments ? (
-                          <View style={styles.historyNotesBox}>
-                            <Text style={styles.historyNotesText}>{log.comments}</Text>
-                          </View>
-                        ) : null}
-                      </View>
-                    )}
-                  </View>
-                ))
+                    );
+                  })
               )}
             </ScrollView>
           </View>
         </View>
       </Modal>
 
-      {/* Report Generator Modal Triggered from button header row */}
+      {/* Report Generator Modal */}
       <Modal
         animationType="slide"
         transparent={true}
@@ -650,13 +617,9 @@ async function handleAddLog(newLog) {
             <View style={styles.modalHeader}>
               <View>
                 <Text style={styles.modalTitle}>Performance Report</Text>
-                <Text style={styles.modalSub}>
-                  {selectedStudent?.first_name 
-                    ? `${selectedStudent.first_name} ${selectedStudent.last_name}` 
-                    : selectedStudent?.name}
-                </Text>
+                <Text style={styles.modalSub}>{studentDisplayName}</Text>
               </View>
-              <TouchableOpacity 
+              <TouchableOpacity
                 onPress={() => setViewingReport(false)}
                 style={styles.closeModalBtn}
               >
@@ -664,17 +627,15 @@ async function handleAddLog(newLog) {
               </TouchableOpacity>
             </View>
 
-            <ScrollView 
+            <ScrollView
               showsVerticalScrollIndicator={false}
               contentContainerStyle={{ paddingBottom: spacing.xl }}
             >
               <ReportGenerator
                 studentId={selectedId}
-                studentName={selectedStudent?.first_name
-                  ? `${selectedStudent.first_name} ${selectedStudent.last_name}`
-                  : selectedStudent?.name}
+                studentName={studentDisplayName}
                 logs={studentLogs}
-                classroomId={course.id}
+                classroomId={classId}
               />
             </ScrollView>
           </View>
@@ -1016,6 +977,8 @@ const styles = StyleSheet.create({
     fontSize: fonts.sizes.body,
     fontWeight: '600',
     color: colors.text,
+    flex: 1,
+    marginRight: spacing.sm,
   },
   historySubText: {
     fontSize: fonts.sizes.caption,
@@ -1036,13 +999,6 @@ const styles = StyleSheet.create({
     lineHeight: 16,
   },
 
-  // ---------------------------------------------------------------------
-  // CHANGED: styles for RangeGroupSection — the "Today's Ranges" /
-  // "Recent Ranges" dashboard panels. `rangesSectionHighlighted` gives the
-  // bronze/cream brand treatment used for "Today's Ranges" per the
-  // reference screenshot; without it, the section stays a plain surface
-  // card (used for "Recent Ranges") so the two read as visually distinct.
-  // ---------------------------------------------------------------------
   rangesSection: {
     backgroundColor: colors.surface,
     borderRadius: radii.lg,
