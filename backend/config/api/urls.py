@@ -28,6 +28,9 @@ urlpatterns = [
     path("report-card/<int:id>/docx/", ReportCardDocxView.as_view(), name="report-card-docx"),
     path("report/custom/docx/", CustomRangeReportDocxView.as_view(), name="custom-range-report-docx"),
     
+    path("stats/student/", StudentClassStatsView.as_view(), name="student_class_stats"),
+    path("stats/class/<int:class_id>/", ClassAverageStatsView.as_view(), name="class_average_stats"),
+
     # Admin Views
     path("admin/classes/", ClassesList.as_view(), name="admin_classes"),
     path("admin/classes/bulk-import/", BulkImportClassesView.as_view(), name="admin_bulk_import_classes"),  

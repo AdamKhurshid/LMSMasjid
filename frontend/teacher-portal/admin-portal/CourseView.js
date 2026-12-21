@@ -1,24 +1,15 @@
 // screens/CourseView.js
-// -----------------------------------------------------------------------------
-// Al-Hidaya — Admin: Course View (detail)
-//
-// Read-only detail screen opened from a CourseCard tap on ManageCourses.
-// Shows the course info and links to:
-//   - EditClass       (edit button)
-//   - StudentRoster   (existing roster screen — closely related to a course
-//                       detail page; remove this block if you don't want it)
-//
-// Layout/chrome (AdminSidebar, responsive breakpoint, mobile drawer, header)
-// mirrors DashboardScreen via the shared useAdminLayout hook.
-//
-// NOTE: There's no single-course-detail API yet, so this screen works off
-// the `course` object passed via navigation params from ManageCourses. Swap
-// the placeholder useEffect below for a real GET /select_class/<id>/ call
-// once that endpoint exists.
-// -----------------------------------------------------------------------------
-
 import { useState, useCallback, useEffect } from 'react';
-import { View, Text, Image, ScrollView, Pressable, Animated, StyleSheet } from 'react-native';
+import {
+  View,
+  Text,
+  Image,
+  ScrollView,
+  Pressable,
+  Animated,
+  ActivityIndicator,
+  StyleSheet,
+} from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import AdminSidebar from '../components/AdminSidebar';
@@ -36,45 +27,46 @@ const BRONZE_COLORS = {
   borderLight: '#E5E7EB',
   successBg: '#E6F2EB',
   successText: '#2E8B57',
+  statsBg: '#F9F6F0',
 };
+
+function getCourseId(course) {
+  return course?.id ?? course?._id ?? course?.class_id;
+}
+
+function formatMetric(value, suffix = '') {
+  if (value === null || value === undefined || Number.isNaN(Number(value))) {
+    return 'N/A';
+  }
+  return `${value}${suffix}`;
+}
 
 export default function CourseView({ route, navigation }) {
   const { course: initialCourse } = route.params;
-  const [course, setCourse] = useState(initialCourse);
+  const [course] = useState(initialCourse);
   const [teacherName, setTeacherName] = useState('');
 
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState(null);
+  const [stats, setStats] = useState(null);
+  const [statsLoading, setStatsLoading] = useState(false);
+  const [statsError, setStatsError] = useState(null);
 
   const layout = useAdminLayout();
-  const { isWide, sidebarVisible, setSidebarVisible, menuOpen, setMenuOpen, translateX, backdrop, admin, courses, handleSignOut } = layout;
+  const {
+    isWide,
+    sidebarVisible,
+    setSidebarVisible,
+    menuOpen,
+    setMenuOpen,
+    translateX,
+    backdrop,
+    admin,
+    courses,
+    handleSignOut,
+  } = layout;
 
-  // PLACEHOLDER: no GET-single-course endpoint yet. Once the backend adds
-  // one (e.g. GET /select_class/<id>/), fetch it here on mount so this
-  // screen reflects edits made elsewhere:
-  //
-  // useEffect(() => {
-  //   async function refresh() {
-  //     try {
-  //       const response = await api.get(`/select_class/${course.id}/`);
-  //       setCourse(response.data);
-  //     } catch (err) {
-  //       console.error(err);
-  //     }
-  //   }
-  //   refresh();
-  // }, []);
-
-  // const teacherName =
-  //   course.teachers ??
-  //   (typeof course.teacher === 'string'
-  //     ? course.teacher
-  //     : course.teacher && (course.teacher.first_name || course.teacher.last_name)
-  //     ? `${course.teacher.first_name ?? ''} ${course.teacher.last_name ?? ''}`.trim()
-  //     : null) ??
-  //   course.teachers;
-
-  const teacherIds = course.teachers ?? [];
+  const courseId = getCourseId(course);
+  const teacherIds = course?.teachers ?? [];
+  const teacherIdsKey = teacherIds.join(',');
 
   const fetchTeacherDetails = useCallback(async () => {
     if (teacherIds.length === 0) {
@@ -82,37 +74,70 @@ export default function CourseView({ route, navigation }) {
       return;
     }
 
-    setLoading(true);
-    setError(null);
-
     try {
       const responses = await Promise.all(
-        teacherIds.map((id) => {
-        return api.get(`/admin/teacher/${id}/`);
-        })
+        teacherIds.map((id) => api.get(`/admin/teacher/${id}/`))
       );
       const names = responses.map((res) =>
         `${res.data.first_name ?? ''} ${res.data.last_name ?? ''}`.trim()
       );
-      setTeacherName(names.join(', '));
+      setTeacherName(names.join(', ') || 'Unassigned');
     } catch (err) {
       console.error(err);
-      setError(err.message || 'Failed to load teacher details.');
-    } finally {
-      setLoading(false);
+      setTeacherName('Unavailable');
     }
-  }, [teacherIds.join(',')]);
+  }, [teacherIds, teacherIdsKey]);
+
+  const fetchClassStats = useCallback(async () => {
+    if (courseId == null) {
+      setStats(null);
+      setStatsError('Missing class ID for statistics.');
+      return;
+    }
+
+    setStatsLoading(true);
+    setStatsError(null);
+    try {
+      const response = await api.get(`/stats/class/${courseId}/`);
+      setStats(response.data);
+    } catch (err) {
+      console.error(err);
+      setStats(null);
+      setStatsError(err?.message || 'Failed to load class statistics.');
+    } finally {
+      setStatsLoading(false);
+    }
+  }, [courseId]);
 
   useEffect(() => {
-  fetchTeacherDetails();
+    fetchTeacherDetails();
   }, [fetchTeacherDetails]);
 
-  const isActive = course.status === 'active';
+  useEffect(() => {
+    fetchClassStats();
+  }, [fetchClassStats]);
+
+  const isActive = course?.status === 'active';
 
   function handleNavigateClass(nextCourse) {
     navigation.navigate('CourseView', { course: nextCourse });
     setMenuOpen(false);
   }
+
+  const statItems = stats
+    ? [
+        { label: 'Class ID', value: formatMetric(stats.class_id ?? courseId) },
+        { label: 'Total Students', value: formatMetric(stats.student_count) },
+        { label: 'Active Students', value: formatMetric(stats.active_student_count) },
+        {
+          label: 'Avg Unexcused Absence',
+          value: formatMetric(stats.avg_unexcused_absence_pct, '%'),
+        },
+        { label: 'Avg Memorized Pages', value: formatMetric(stats.avg_memorized_pages) },
+        { label: 'Avg Reviewed Pages', value: formatMetric(stats.avg_reviewed_pages) },
+        { label: 'Avg Behavior', value: formatMetric(stats.avg_behavior) },
+      ]
+    : [];
 
   return (
     <SafeAreaView style={styles.safe} edges={['top', 'bottom', 'left', 'right']}>
@@ -125,10 +150,18 @@ export default function CourseView({ route, navigation }) {
               style={styles.menuIconButton}
               hitSlop={12}
             >
-              <Ionicons name={sidebarVisible ? 'close' : 'menu'} size={28} color={BRONZE_COLORS.bronzeAccent} />
+              <Ionicons
+                name={sidebarVisible ? 'close' : 'menu'}
+                size={28}
+                color={BRONZE_COLORS.bronzeAccent}
+              />
             </Pressable>
           ) : (
-            <Pressable onPress={() => setMenuOpen(true)} style={styles.menuIconButton} hitSlop={12}>
+            <Pressable
+              onPress={() => setMenuOpen(true)}
+              style={styles.menuIconButton}
+              hitSlop={12}
+            >
               <Ionicons name="menu" size={28} color={BRONZE_COLORS.bronzeAccent} />
             </Pressable>
           )}
@@ -139,7 +172,9 @@ export default function CourseView({ route, navigation }) {
         <View style={styles.headerRight}>
           <View style={styles.adminBadgeContainer}>
             <View style={styles.onlineDot} />
-            <Text style={styles.adminBadgeText}>{admin?.first_name} {admin?.last_name}</Text>
+            <Text style={styles.adminBadgeText}>
+              {admin?.first_name} {admin?.last_name}
+            </Text>
           </View>
           <Pressable onPress={handleSignOut} style={styles.logoutButton}>
             <Ionicons name="log-out-outline" size={26} color="#FFFFFF" />
@@ -169,7 +204,7 @@ export default function CourseView({ route, navigation }) {
             </Pressable>
             <View style={styles.sectionTitleIndicator} />
             <Text style={styles.sectionTitleText} numberOfLines={1}>
-              {course.title ?? course.name ?? 'Course'}
+              {course?.title ?? course?.name ?? 'Course'}
             </Text>
             <View style={{ flex: 1 }} />
             <Pressable
@@ -186,15 +221,26 @@ export default function CourseView({ route, navigation }) {
             <View style={styles.titleCard}>
               <View style={styles.titleRow}>
                 <View style={styles.iconBadge}>
-                  <MaterialCommunityIcons name="book-open-variant" size={28} color={BRONZE_COLORS.bronzeAccent} />
+                  <MaterialCommunityIcons
+                    name="book-open-variant"
+                    size={28}
+                    color={BRONZE_COLORS.bronzeAccent}
+                  />
                 </View>
                 <View style={{ flex: 1 }}>
-                  <Text style={styles.courseTitle}>{course.title ?? course.name}</Text>
-                  {course.program ? <Text style={styles.courseProgram}>{course.program}</Text> : null}
+                  <Text style={styles.courseTitle}>{course?.title ?? course?.name}</Text>
+                  {course?.program ? (
+                    <Text style={styles.courseProgram}>{course.program}</Text>
+                  ) : null}
                 </View>
                 <View style={[styles.badge, isActive ? styles.badgeActive : styles.badgeInactive]}>
-                  <Text style={[styles.badgeText, { color: isActive ? BRONZE_COLORS.successText : BRONZE_COLORS.textMuted }]}>
-                    {course.status ?? 'unknown'}
+                  <Text
+                    style={[
+                      styles.badgeText,
+                      { color: isActive ? BRONZE_COLORS.successText : BRONZE_COLORS.textMuted },
+                    ]}
+                  >
+                    {course?.status ?? 'unknown'}
                   </Text>
                 </View>
               </View>
@@ -202,10 +248,52 @@ export default function CourseView({ route, navigation }) {
 
             {/* Info list */}
             <View style={styles.infoCard}>
-              <InfoRow icon="person-outline" label="Teacher" value={teacherName} />
-              <InfoRow icon="people-outline" label="Registered Students" value={String(course.students ?? '—')} />
-              <InfoRow icon="time-outline" label="Schedule" value={course.schedule ?? '—'} />
-              <InfoRow icon="location-outline" label="Room" value={course.room ?? '—'} last />
+              <InfoRow icon="person-outline" label="Teacher" value={teacherName || 'Loading...'} />
+              <InfoRow
+                icon="people-outline"
+                label="Registered Students"
+                value={String(stats?.student_count ?? course?.students ?? '—')}
+              />
+              <InfoRow icon="time-outline" label="Schedule" value={course?.schedule ?? '—'} />
+              <InfoRow icon="location-outline" label="Room" value={course?.room ?? '—'} last />
+            </View>
+
+            {/* Class Statistics card */}
+            <View style={styles.statsCard}>
+              <View style={styles.statsCardHeader}>
+                <View style={styles.statsHeaderLeft}>
+                  <Ionicons
+                    name="stats-chart-outline"
+                    size={18}
+                    color={BRONZE_COLORS.bronzeAccent}
+                  />
+                  <Text style={styles.statsCardTitle}>Class Statistics</Text>
+                </View>
+                <Pressable onPress={fetchClassStats} hitSlop={8} style={styles.refreshBtn}>
+                  <Ionicons name="refresh" size={16} color={BRONZE_COLORS.bronzeAccent} />
+                  <Text style={styles.refreshBtnText}>Refresh</Text>
+                </Pressable>
+              </View>
+
+              {statsLoading ? (
+                <View style={styles.statsCenter}>
+                  <ActivityIndicator size="small" color={BRONZE_COLORS.bronzeAccent} />
+                  <Text style={styles.statsMutedText}>Loading class statistics...</Text>
+                </View>
+              ) : statsError ? (
+                <View style={styles.statsCenter}>
+                  <Text style={styles.statsErrorText}>{statsError}</Text>
+                </View>
+              ) : (
+                <View style={styles.statsGrid}>
+                  {statItems.map((item) => (
+                    <View key={item.label} style={styles.statTile}>
+                      <Text style={styles.statLabel}>{item.label}</Text>
+                      <Text style={styles.statValue}>{item.value}</Text>
+                    </View>
+                  ))}
+                </View>
+              )}
             </View>
 
             {/* Actions */}
@@ -253,9 +341,16 @@ export default function CourseView({ route, navigation }) {
 function InfoRow({ icon, label, value, last }) {
   return (
     <View style={[styles.infoRow, !last && styles.infoRowBorder]}>
-      <Ionicons name={icon} size={18} color={BRONZE_COLORS.textMuted} style={{ marginRight: 12 }} />
+      <Ionicons
+        name={icon}
+        size={18}
+        color={BRONZE_COLORS.textMuted}
+        style={{ marginRight: 12 }}
+      />
       <Text style={styles.infoLabel}>{label}</Text>
-      <Text style={styles.infoValue} numberOfLines={1}>{value}</Text>
+      <Text style={styles.infoValue} numberOfLines={1}>
+        {value}
+      </Text>
     </View>
   );
 }
@@ -263,7 +358,12 @@ function InfoRow({ icon, label, value, last }) {
 const styles = StyleSheet.create({
   safe: { flex: 1, backgroundColor: BRONZE_COLORS.bronzeAccent },
   mainLayout: { flex: 1, flexDirection: 'row', backgroundColor: BRONZE_COLORS.bgCanvas },
-  desktopNavWrapper: { width: DRAWER_WIDTH, backgroundColor: '#ffffff', borderRightWidth: 1, borderRightColor: BRONZE_COLORS.borderLight },
+  desktopNavWrapper: {
+    width: DRAWER_WIDTH,
+    backgroundColor: '#ffffff',
+    borderRightWidth: 1,
+    borderRightColor: BRONZE_COLORS.borderLight,
+  },
 
   hubHeader: {
     height: 76,
@@ -281,14 +381,30 @@ const styles = StyleSheet.create({
   hubTitle: { fontSize: 20, fontWeight: '700', color: BRONZE_COLORS.textDark, letterSpacing: 0.3 },
 
   headerRight: { flexDirection: 'row', alignItems: 'center', gap: 20 },
-  adminBadgeContainer: { flexDirection: 'row', alignItems: 'center', backgroundColor: 'rgba(243, 133, 6, 0.18)', paddingHorizontal: 16, paddingVertical: 8, borderRadius: 24, gap: 10 },
+  adminBadgeContainer: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: 'rgba(243, 133, 6, 0.18)',
+    paddingHorizontal: 16,
+    paddingVertical: 8,
+    borderRadius: 24,
+    gap: 10,
+  },
   onlineDot: { width: 10, height: 10, borderRadius: 5, backgroundColor: '#01885b' },
   adminBadgeText: { color: '#0f0f0f', fontSize: 16, fontWeight: '600' },
   logoutButton: { padding: 8, backgroundColor: 'rgb(221, 5, 5)', borderRadius: 8 },
 
   scrollCanvas: { padding: 32, maxWidth: 1200, width: '100%', alignSelf: 'center' },
 
-  sectionHeaderRow: { flexDirection: 'row', alignItems: 'center', gap: 12, marginBottom: 24, maxWidth: 700, width: '100%', alignSelf: 'center' },
+  sectionHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    marginBottom: 24,
+    maxWidth: 700,
+    width: '100%',
+    alignSelf: 'center',
+  },
   sectionTitleIndicator: { width: 6, height: 24, backgroundColor: BRONZE_COLORS.bronzeBright, borderRadius: 3 },
   sectionTitleText: { fontSize: 20, fontWeight: '700', color: BRONZE_COLORS.textDark, flexShrink: 1 },
 
@@ -314,9 +430,23 @@ const styles = StyleSheet.create({
     marginBottom: 20,
   },
   titleRow: { flexDirection: 'row', alignItems: 'center', gap: 14 },
-  iconBadge: { width: 52, height: 52, borderRadius: 12, backgroundColor: '#FEF3C7', alignItems: 'center', justifyContent: 'center' },
+  iconBadge: {
+    width: 52,
+    height: 52,
+    borderRadius: 12,
+    backgroundColor: '#FEF3C7',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   courseTitle: { fontSize: 20, fontWeight: '800', color: BRONZE_COLORS.textDark },
-  courseProgram: { fontSize: 12, fontWeight: '600', color: BRONZE_COLORS.bronzeBright, marginTop: 2, textTransform: 'uppercase', letterSpacing: 0.5 },
+  courseProgram: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: BRONZE_COLORS.bronzeBright,
+    marginTop: 2,
+    textTransform: 'uppercase',
+    letterSpacing: 0.5,
+  },
   badge: { paddingHorizontal: 12, paddingVertical: 6, borderRadius: 999 },
   badgeActive: { backgroundColor: BRONZE_COLORS.successBg },
   badgeInactive: { backgroundColor: '#F3F4F6' },
@@ -327,13 +457,94 @@ const styles = StyleSheet.create({
     borderRadius: 14,
     borderWidth: 1,
     borderColor: BRONZE_COLORS.borderLight,
-    marginBottom: 24,
+    marginBottom: 20,
     overflow: 'hidden',
   },
   infoRow: { flexDirection: 'row', alignItems: 'center', paddingVertical: 14, paddingHorizontal: 20 },
   infoRowBorder: { borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: BRONZE_COLORS.borderLight },
   infoLabel: { fontSize: 14, color: BRONZE_COLORS.textMuted, width: 150 },
   infoValue: { flex: 1, fontSize: 14, fontWeight: '600', color: BRONZE_COLORS.textDark, textAlign: 'right' },
+
+  statsCard: {
+    backgroundColor: BRONZE_COLORS.surfaceWhite,
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: BRONZE_COLORS.borderLight,
+    padding: 18,
+    marginBottom: 24,
+    gap: 14,
+  },
+  statsCardHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  statsHeaderLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  statsCardTitle: {
+    fontSize: 15,
+    fontWeight: '700',
+    color: BRONZE_COLORS.textDark,
+  },
+  refreshBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 8,
+    backgroundColor: BRONZE_COLORS.statsBg,
+    borderWidth: 1,
+    borderColor: BRONZE_COLORS.borderLight,
+  },
+  refreshBtnText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: BRONZE_COLORS.bronzeAccent,
+  },
+  statsGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 10,
+  },
+  statTile: {
+    minWidth: 150,
+    flexGrow: 1,
+    backgroundColor: BRONZE_COLORS.statsBg,
+    borderWidth: 1,
+    borderColor: BRONZE_COLORS.borderLight,
+    borderRadius: 10,
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+    gap: 4,
+  },
+  statLabel: {
+    fontSize: 12,
+    color: BRONZE_COLORS.textMuted,
+    fontWeight: '500',
+  },
+  statValue: {
+    fontSize: 16,
+    fontWeight: '700',
+    color: BRONZE_COLORS.textDark,
+  },
+  statsCenter: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingVertical: 8,
+  },
+  statsMutedText: {
+    fontSize: 13,
+    color: BRONZE_COLORS.textMuted,
+  },
+  statsErrorText: {
+    fontSize: 13,
+    color: '#DD0505',
+  },
 
   primaryButton: {
     flexDirection: 'row',
@@ -362,5 +573,12 @@ const styles = StyleSheet.create({
   secondaryButtonText: { color: BRONZE_COLORS.bronzeAccent, fontWeight: '700', fontSize: 15 },
 
   mobileBackdropLayer: { ...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(120, 53, 15, 0.4)' },
-  mobileDrawerContainer: { position: 'absolute', top: 62, bottom: 0, left: 0, width: DRAWER_WIDTH, backgroundColor: '#FFFFFF' },
+  mobileDrawerContainer: {
+    position: 'absolute',
+    top: 62,
+    bottom: 0,
+    left: 0,
+    width: DRAWER_WIDTH,
+    backgroundColor: '#FFFFFF',
+  },
 });

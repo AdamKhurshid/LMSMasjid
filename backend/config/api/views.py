@@ -510,7 +510,139 @@ class CreateClassAccountsView(APIView):
             },
             status=http_status.HTTP_201_CREATED,
         )
+def range_to_pages(range_obj):
+    """Estimates Mushaf pages for a QuranRange down to fractional page precision."""
+    surah_idx = range_obj.surah - 1
+    if not (0 <= surah_idx < len(SURAH_AYAH_COUNTS)):
+        return 0.0
+    ayah_span = max(0, range_obj.ayah_final - range_obj.ayah_init + 1)
+    # Proportional fallback across the 604-page Mushaf; replace with a
+    # Mushaf page-boundary table if exact page-turn accuracy is required.
+    return (ayah_span / TOTAL_QURAN_AYAHS) * TOTAL_MUSHAF_PAGES
 
+
+def compute_student_stats(student_id, class_id):
+    logs = list(
+        Log.objects.filter(student_id=student_id, logged_by_id=class_id)
+        .prefetch_related("ranges")
+    )
+    total_logs = len(logs)
+    if total_logs == 0:
+        return {
+            "student_id": student_id,
+            "class_id": class_id,
+            "log_count": 0,
+            "unexcused_absence_pct": 0.0,
+            "memorized_pages": 0.0,
+            "reviewed_pages": 0.0,
+            "avg_behavior": None,
+        }
+
+    unexcused_absences = sum(1 for log in logs if log.attendance == 1)
+    unexcused_absence_pct = round((unexcused_absences / total_logs) * 100, 1)
+
+    memorized_pages = 0.0
+    reviewed_pages = 0.0
+    behaviors = []
+
+    for log in logs:
+        if log.behavior is not None:
+            behaviors.append(log.behavior)
+        for r in log.ranges.all():
+            pages = range_to_pages(r)
+            if r.log_type == 1:
+                memorized_pages += pages
+            elif r.log_type == 2:
+                reviewed_pages += pages
+
+    avg_behavior = round(sum(behaviors) / len(behaviors), 1) if behaviors else None
+
+    return {
+        "student_id": student_id,
+        "class_id": class_id,
+        "log_count": total_logs,
+        "unexcused_absence_pct": unexcused_absence_pct,
+        "memorized_pages": round(memorized_pages, 1),
+        "reviewed_pages": round(reviewed_pages, 1),
+        "avg_behavior": avg_behavior,
+    }
+
+
+class StudentClassStatsView(generics.GenericAPIView):
+    """GET /stats/student/?student_id=<id>&class_id=<id>"""
+
+    def get(self, request, *args, **kwargs):
+        student_id = request.query_params.get("student_id")
+        class_id = request.query_params.get("class_id")
+
+        if not student_id or not class_id:
+            return Response(
+                {"error": "Both student_id and class_id are required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        get_object_or_404(User, id=student_id)
+        get_object_or_404(Class, class_id=class_id)
+
+        stats = compute_student_stats(int(student_id), int(class_id))
+        return Response(stats, status=status.HTTP_200_OK)
+
+
+class ClassAverageStatsView(generics.GenericAPIView):
+    """GET /stats/class/<int:class_id>/"""
+
+    def get(self, request, class_id, *args, **kwargs):
+        classroom = get_object_or_404(Class, class_id=class_id)
+        student_ids = list(classroom.students or [])
+
+        # Include any student who has logs in this class even if omitted from JSON list.
+        logged_ids = list(
+            Log.objects.filter(logged_by=classroom)
+            .values_list("student_id", flat=True)
+            .distinct()
+        )
+        all_student_ids = list(dict.fromkeys([*student_ids, *logged_ids]))
+
+        per_student = [compute_student_stats(sid, class_id) for sid in all_student_ids]
+        active = [s for s in per_student if s["log_count"] > 0]
+
+        if not active:
+            return Response(
+                {
+                    "class_id": class_id,
+                    "student_count": len(all_student_ids),
+                    "active_student_count": 0,
+                    "avg_unexcused_absence_pct": 0.0,
+                    "avg_memorized_pages": 0.0,
+                    "avg_reviewed_pages": 0.0,
+                    "avg_behavior": None,
+                },
+                status=status.HTTP_200_OK,
+            )
+
+        behavior_scores = [s["avg_behavior"] for s in active if s["avg_behavior"] is not None]
+
+        return Response(
+            {
+                "class_id": class_id,
+                "student_count": len(all_student_ids),
+                "active_student_count": len(active),
+                "avg_unexcused_absence_pct": round(
+                    sum(s["unexcused_absence_pct"] for s in active) / len(active), 1
+                ),
+                "avg_memorized_pages": round(
+                    sum(s["memorized_pages"] for s in active) / len(active), 1
+                ),
+                "avg_reviewed_pages": round(
+                    sum(s["reviewed_pages"] for s in active) / len(active), 1
+                ),
+                "avg_behavior": round(sum(behavior_scores) / len(behavior_scores), 1)
+                if behavior_scores
+                else None,
+            },
+            status=status.HTTP_200_OK,
+        )
+        
 quran_surahs = {
     1: "Al-Fatiha",
     2: "Al-Baqara",
@@ -627,3 +759,17 @@ quran_surahs = {
     113: "Al-Falaq",
     114: "An-Nas"
 }
+
+SURAH_AYAH_COUNTS = [
+    7, 286, 200, 176, 120, 165, 206, 75, 129, 109, 123, 111, 43, 52, 99, 128,
+    111, 110, 98, 135, 112, 78, 118, 64, 77, 227, 93, 88, 69, 60, 34, 30, 73,
+    54, 45, 83, 182, 88, 75, 85, 54, 53, 89, 59, 37, 35, 38, 29, 18, 45, 60,
+    49, 62, 55, 78, 96, 29, 22, 24, 13, 14, 11, 11, 18, 12, 12, 30, 52, 52,
+    44, 28, 28, 20, 56, 40, 31, 50, 40, 46, 42, 29, 19, 36, 25, 22, 17, 19,
+    26, 30, 20, 15, 21, 11, 8, 8, 19, 5, 8, 8, 11, 11, 8, 3, 9, 5, 4, 7, 3,
+    6, 3, 5, 4, 5, 6,
+]
+TOTAL_MUSHAF_PAGES = 604.0
+TOTAL_QURAN_AYAHS = float(sum(SURAH_AYAH_COUNTS))
+
+
