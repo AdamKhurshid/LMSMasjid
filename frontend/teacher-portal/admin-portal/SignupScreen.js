@@ -69,7 +69,8 @@ function validate(trimmedFirstName, trimmedLastName, trimmedEmail) {
 
   return next;
 }
-const API_URL = 'http://127.0.0.1:8000/';
+const BASE_URL = process.env.EXPO_PUBLIC_BASE_URL; // Fallback for local development
+const API_URL = BASE_URL.replace("/api", ""); // Remove the /api part for the backend URL
 
 const { setAuthenticated } = useAuth();
 
