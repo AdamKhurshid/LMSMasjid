@@ -111,17 +111,33 @@ class TeachersListView(ListAPIView):
 
 class UpdateClassView(APIView):
     permission_classes = [IsAdminRole]
- 
-    def patch(self, request, id):
-        classroom = get_object_or_404(Class, class_id=id)
- 
-        serializer = UpdateClassSerializer(classroom, data=request.data, partial=True)
-        if serializer.is_valid():
-            serializer.save()
-            return Response(ClassSerializer(classroom).data)
- 
-        return Response(serializer.errors, status=http_status.HTTP_400_BAD_REQUEST)
 
+    def patch(self, request, id):
+        classroom = Class.objects.filter(class_id=id).first() or get_object_or_404(Class, pk=id)
+
+        data = request.data.copy() if hasattr(request.data, "copy") else dict(request.data)
+
+        if "teachers" in data:
+            raw_teacher_ids = _normalize_id_list(data.get("teachers") or [])
+            valid_teacher_ids = set(
+                User.objects.filter(id__in=raw_teacher_ids, role=0).values_list("id", flat=True)
+            )
+            data["teachers"] = [tid for tid in raw_teacher_ids if tid in valid_teacher_ids]
+
+        if "students" in data:
+            raw_student_ids = _normalize_id_list(data.get("students") or [])
+            valid_student_ids = set(
+                User.objects.filter(id__in=raw_student_ids, role=2).values_list("id", flat=True)
+            )
+            data["students"] = [sid for sid in raw_student_ids if sid in valid_student_ids]
+
+        serializer = UpdateClassSerializer(classroom, data=data, partial=True)
+        if serializer.is_valid():
+            updated = serializer.save()
+            return Response(ClassSerializer(updated).data)
+
+        return Response(serializer.errors, status=http_status.HTTP_400_BAD_REQUEST)
+        
     def delete(self, request, id):
         classroom = get_object_or_404(Class, class_id=id)
 
@@ -493,3 +509,228 @@ class UpsertUserView(APIView):
 
     def put(self, request):
         return _upsert_user_from_data(request.data, is_update_endpoint=True)
+
+class BulkImportClassesView(APIView):
+    """
+    POST /admin/classes/bulk-import/
+    Creates or updates multiple Class records from staged CSV data, resolving
+    existing or newly created Teacher (role=0) and Student (role=2) users.
+    """
+
+    permission_classes = [IsAdminRole]
+
+    def _resolve_teacher(self, entry):
+        existing_id = entry.get("existing_id")
+        is_existing = bool(entry.get("is_existing"))
+        first_name = (entry.get("first_name") or "").strip()
+        last_name = (entry.get("last_name") or "").strip()
+        username = (entry.get("username") or "").strip()
+        email = (entry.get("email") or "").strip()
+        password = entry.get("password") or ""
+
+        if not first_name or not last_name:
+            raise ValueError("Every teacher must have a first_name and last_name.")
+
+        if existing_id is not None:
+            teacher = User.objects.filter(id=existing_id, role=0).first()
+            if teacher is None:
+                raise ValueError(f"Existing teacher id={existing_id} was not found.")
+            teacher.first_name = first_name
+            teacher.last_name = last_name
+            teacher.save(update_fields=["first_name", "last_name"])
+            return teacher, False
+
+        matched = (
+            User.objects.filter(
+                first_name__iexact=first_name,
+                last_name__iexact=last_name,
+                role=0,
+            )
+            .order_by("id")
+            .first()
+        )
+
+        if matched is not None:
+            target_username = username or matched.username
+            target_email = email or matched.email
+            collision = _find_collision_error(
+                target_username,
+                target_email,
+                exclude_user_id=matched.id,
+            )
+            if collision:
+                msg = next(iter(collision.values()))[0]
+                raise ValueError(f"Teacher {first_name} {last_name}: {msg}")
+
+            matched.first_name = first_name
+            matched.last_name = last_name
+            matched.username = target_username
+            matched.email = target_email
+            if password:
+                matched.set_password(password)
+            matched.save()
+            return matched, False
+
+        if is_existing:
+            raise ValueError(f"Existing teacher {first_name} {last_name} was not found.")
+
+        if not username or not email or not password:
+            raise ValueError(
+                f"New teacher {first_name} {last_name} requires username, email, and password."
+            )
+
+        collision = _find_collision_error(username, email)
+        if collision:
+            msg = next(iter(collision.values()))[0]
+            raise ValueError(f"Teacher {first_name} {last_name}: {msg}")
+
+        teacher = User.objects.create_user(
+            username=username,
+            email=email,
+            password=password,
+            first_name=first_name,
+            last_name=last_name,
+            role=0,
+        )
+        return teacher, True
+
+    def _resolve_student(self, entry):
+        existing_id = entry.get("existing_id")
+        first_name = (entry.get("first_name") or "").strip()
+        last_name = (entry.get("last_name") or "").strip()
+
+        if not first_name or not last_name:
+            raise ValueError("Every student must have a first_name and last_name.")
+
+        if existing_id is not None:
+            student = User.objects.filter(id=existing_id, role=2).first()
+            if student is None:
+                raise ValueError(f"Existing student id={existing_id} was not found.")
+            return student, False
+
+        matched = (
+            User.objects.filter(
+                first_name__iexact=first_name,
+                last_name__iexact=last_name,
+                role=2,
+            )
+            .order_by("id")
+            .first()
+        )
+        if matched is not None:
+            return matched, False
+
+        username_base = f"{first_name}{last_name}"
+        username = username_base
+        suffix = 1
+        while User.objects.filter(username=username).exists():
+            suffix += 1
+            username = f"{username_base}{suffix}"
+
+        student = User.objects.create_user(
+            username=username,
+            first_name=first_name,
+            last_name=last_name,
+            password="studentpass",
+            role=2,
+        )
+        return student, True
+
+    def post(self, request):
+        classes_data = request.data.get("classes")
+        if not isinstance(classes_data, list) or len(classes_data) == 0:
+            return Response(
+                {"error": "classes must be a non-empty list."},
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+
+        created_classes = []
+        updated_classes = []
+        created_teachers = []
+        created_students = []
+
+        try:
+            with transaction.atomic():
+                for raw_cls in classes_data:
+                    class_name = (raw_cls.get("class_name") or "").strip()
+                    program = (raw_cls.get("program") or "").strip()
+                    schedule = (raw_cls.get("schedule") or "").strip()
+                    room = (raw_cls.get("room") or "").strip()
+                    existing_class_id = raw_cls.get("existing_class_id")
+
+                    if not all([class_name, program, schedule, room]):
+                        raise ValueError(
+                            f"Class '{class_name or 'Untitled'}' requires class_name, program, schedule, and room."
+                        )
+
+                    teacher_ids = []
+                    for t_entry in raw_cls.get("teachers") or []:
+                        teacher, was_created = self._resolve_teacher(t_entry)
+                        if teacher.id not in teacher_ids:
+                            teacher_ids.append(teacher.id)
+                        if was_created:
+                            created_teachers.append(
+                                {"id": teacher.id, "username": teacher.username}
+                            )
+
+                    student_ids = []
+                    for s_entry in raw_cls.get("students") or []:
+                        student, was_created = self._resolve_student(s_entry)
+                        if student.id not in student_ids:
+                            student_ids.append(student.id)
+                        if was_created:
+                            created_students.append(
+                                {"id": student.id, "username": student.username}
+                            )
+
+                    classroom = None
+                    if existing_class_id is not None:
+                        classroom = Class.objects.filter(class_id=existing_class_id).first()
+                    if classroom is None:
+                        classroom = Class.objects.filter(
+                            class_name__iexact=class_name
+                        ).first()
+
+                    if classroom is not None:
+                        classroom.class_name = class_name
+                        classroom.program = program
+                        classroom.schedule = schedule
+                        classroom.room = room
+                        merged_teachers = _normalize_id_list(classroom.teachers or [])
+                        for tid in teacher_ids:
+                            if tid not in merged_teachers:
+                                merged_teachers.append(tid)
+                        merged_students = _normalize_id_list(classroom.students or [])
+                        for sid in student_ids:
+                            if sid not in merged_students:
+                                merged_students.append(sid)
+                        classroom.teachers = merged_teachers
+                        classroom.students = merged_students
+                        classroom.save()
+                        updated_classes.append(classroom.class_id)
+                    else:
+                        classroom = Class.objects.create(
+                            class_name=class_name,
+                            program=program,
+                            schedule=schedule,
+                            room=room,
+                            teachers=teacher_ids,
+                            students=student_ids,
+                            status=True,
+                        )
+                        created_classes.append(classroom.class_id)
+        except ValueError as exc:
+            return Response(
+                {"error": str(exc)},
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+
+        return Response(
+            {
+                "created_classes": created_classes,
+                "updated_classes": updated_classes,
+                "created_teachers": created_teachers,
+                "created_students": created_students,
+            },
+            status=http_status.HTTP_201_CREATED,
+        )

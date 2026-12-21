@@ -3,18 +3,18 @@
 // Al-Hidaya — Admin: Edit Class
 //
 // Opened from CourseView's Edit button. Editable fields: class name, program,
-// schedule, room, status (active/inactive toggle), and teacher assignment
-// (checklist against GET /admin/teachers/) — pre-filled from the course
-// passed via navigation params, and saved via PATCH /edit_class/<id>/.
+// schedule, room, status (active/inactive toggle), searchable teacher
+// assignment, and searchable student assignment — pre-filled from the course
+// passed via navigation params and hydrated from the latest class record,
+// saved via PATCH /admin/update_class/<id>/.
 // Also supports deleting the course (with a confirmation prompt) via
-// DELETE /edit_class/<id>/. See backend/edit_class_view.py for the matching
-// Django view/serializer.
+// DELETE /admin/update_class/<id>/.
 //
 // Layout/chrome (AdminSidebar, responsive breakpoint, mobile drawer, header)
 // mirrors DashboardScreen via the shared useAdminLayout hook.
 // -----------------------------------------------------------------------------
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   View,
   Text,
@@ -37,11 +37,6 @@ import { brand, brandImages } from '../constants/brand';
 import { colors, spacing, radii, fonts } from '../constants/theme.js';
 import useAdminLayout, { DRAWER_WIDTH } from '../components/useAdminLayout';
 
-// Alert.alert with multiple buttons (Cancel/Delete) isn't implemented by
-// react-native-web — it silently no-ops in a browser, which made the delete
-// confirmation appear to do nothing. These helpers fall back to the
-// browser's native confirm()/alert() on web, and use the real Alert.alert
-// on iOS/Android where it works correctly.
 function confirmDialog(title, message) {
   if (Platform.OS === 'web') {
     return Promise.resolve(window.confirm(`${title}\n\n${message}`));
@@ -63,13 +58,69 @@ function notify(title, message, onDismiss) {
   }
 }
 
+function normalizeIdList(value) {
+  let list = value;
+  if (typeof list === 'string') {
+    const trimmed = list.trim();
+    if (!trimmed) return [];
+    try {
+      list = JSON.parse(trimmed);
+    } catch {
+      list = trimmed
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+    }
+  }
+  if (list && !Array.isArray(list) && typeof list === 'object') {
+    list = Object.values(list);
+  }
+  if (!Array.isArray(list)) return [];
+  return list
+    .map((item) => (typeof item === 'object' && item !== null ? item.id : item))
+    .filter((id) => id !== null && id !== undefined);
+}
+
+function isTeacherUser(u) {
+  return u?.role === 0 || u?.role === 'Teacher';
+}
+
+function isStudentUser(u) {
+  return u?.role === 2 || u?.role === 'Student';
+}
+
+function formatUserLabel(u) {
+  const full = `${u?.first_name ?? ''} ${u?.last_name ?? ''}`.trim();
+  return full || u?.username || u?.email || `User #${u?.id}`;
+}
+
+function findMatchingClass(rawClasses, courseId) {
+  if (!Array.isArray(rawClasses) || courseId == null) return null;
+  const target = String(courseId);
+  return (
+    rawClasses.find((c) => String(c.class_id ?? c.id ?? '') === target) || null
+  );
+}
+
 export default function EditClass({ route, navigation }) {
   const { course } = route.params;
+  const courseId = course.class_id ?? course.id;
 
   const layout = useAdminLayout();
-  const { isWide, sidebarVisible, setSidebarVisible, menuOpen, setMenuOpen, translateX, backdrop, admin, courses, handleSignOut } = layout;
+  const {
+    isWide,
+    sidebarVisible,
+    setSidebarVisible,
+    menuOpen,
+    setMenuOpen,
+    translateX,
+    backdrop,
+    admin,
+    courses,
+    handleSignOut,
+  } = layout;
 
-  const [className, setClassName] = useState(course.title ?? course.name ?? '');
+  const [className, setClassName] = useState(course.class_name ?? course.title ?? course.name ?? '');
   const [program, setProgram] = useState(course.program ?? '');
   const [schedule, setSchedule] = useState(course.schedule ?? '');
   const [room, setRoom] = useState(course.room ?? '');
@@ -79,38 +130,147 @@ export default function EditClass({ route, navigation }) {
   const [deleting, setDeleting] = useState(false);
   const [errors, setErrors] = useState({});
 
-  // Teacher assignment — fetch every teacher so the admin can check/uncheck
-  // who's assigned. Assumed endpoint: GET /admin/teachers/ (adjust the path
-  // below if yours differs). Handles both a bare array response and a
-  // paginated { results: [...] } response.
+  // Track whether the admin manually toggled rosters so late fetches don't clobber edits.
+  const userTouchedTeachersRef = useRef(false);
+  const userTouchedStudentsRef = useRef(false);
+
+  // Teachers state + search
   const [allTeachers, setAllTeachers] = useState([]);
-  const [selectedTeacherIds, setSelectedTeacherIds] = useState(course.teachers ?? []);
+  const [selectedTeacherIds, setSelectedTeacherIds] = useState(() =>
+    normalizeIdList(course.teachers ?? course.teacher_ids)
+  );
+  const [teacherSearch, setTeacherSearch] = useState('');
   const [teachersLoading, setTeachersLoading] = useState(true);
   const [teachersError, setTeachersError] = useState(null);
 
-  const fetchAllTeachers = useCallback(async () => {
+  // Students state + search
+  const [allStudents, setAllStudents] = useState([]);
+  const [selectedStudentIds, setSelectedStudentIds] = useState(() =>
+    normalizeIdList(course.students ?? course.student_ids ?? course.enrolled_students)
+  );
+  const [studentSearch, setStudentSearch] = useState('');
+  const [studentsLoading, setStudentsLoading] = useState(true);
+  const [studentsError, setStudentsError] = useState(null);
+
+  const fetchRoster = useCallback(async () => {
     setTeachersLoading(true);
+    setStudentsLoading(true);
     setTeachersError(null);
+    setStudentsError(null);
+
     try {
-      const response = await api.get('/admin/teachers/');
-      const list = Array.isArray(response.data) ? response.data : response.data?.results ?? [];
-      setAllTeachers(list);
+      const [teachersRes, usersRes, classDetailRes, classesListRes] = await Promise.allSettled([
+        api.get('/admin/teachers/'),
+        api.get('/admin/users/'),
+        courseId != null ? api.get(`/admin/update_class/${courseId}/`) : Promise.reject(),
+        api.get('/admin/classes/'),
+      ]);
+
+      const rawUsers =
+        usersRes.status === 'fulfilled'
+          ? Array.isArray(usersRes.value.data)
+            ? usersRes.value.data
+            : usersRes.value.data?.users ?? usersRes.value.data?.results ?? []
+          : [];
+
+      if (teachersRes.status === 'fulfilled') {
+        const list = Array.isArray(teachersRes.value.data)
+          ? teachersRes.value.data
+          : teachersRes.value.data?.results ?? [];
+        setAllTeachers(list);
+      } else if (rawUsers.length > 0) {
+        setAllTeachers(rawUsers.filter(isTeacherUser));
+      } else {
+        setTeachersError('Failed to load teacher list.');
+      }
+
+      if (usersRes.status === 'fulfilled') {
+        setAllStudents(rawUsers.filter(isStudentUser));
+      } else {
+        setStudentsError('Failed to load student list.');
+      }
+
+      const detailFromEndpoint =
+        classDetailRes.status === 'fulfilled' && classDetailRes.value?.data
+          ? classDetailRes.value.data
+          : null;
+
+      const listData =
+        classesListRes.status === 'fulfilled'
+          ? Array.isArray(classesListRes.value.data)
+            ? classesListRes.value.data
+            : classesListRes.value.data?.classes ?? classesListRes.value.data?.results ?? []
+          : [];
+
+      const latestClass = detailFromEndpoint || findMatchingClass(listData, courseId);
+
+      if (latestClass) {
+        const serverTeachers = normalizeIdList(latestClass.teachers ?? latestClass.teacher_ids);
+        const serverStudents = normalizeIdList(
+          latestClass.students ?? latestClass.student_ids ?? latestClass.enrolled_students
+        );
+
+        if (!userTouchedTeachersRef.current) {
+          setSelectedTeacherIds(serverTeachers);
+        }
+        if (!userTouchedStudentsRef.current) {
+          setSelectedStudentIds(serverStudents);
+        }
+      }
     } catch (err) {
       console.error(err);
       setTeachersError('Failed to load teacher list.');
+      setStudentsError('Failed to load student list.');
     } finally {
       setTeachersLoading(false);
+      setStudentsLoading(false);
     }
-  }, []);
+  }, [courseId]);
 
   useEffect(() => {
-    fetchAllTeachers();
-  }, [fetchAllTeachers]);
+    fetchRoster();
+  }, [fetchRoster]);
+
+  const filteredTeachers = useMemo(() => {
+    const q = teacherSearch.trim().toLowerCase();
+    if (!q) return allTeachers;
+    return allTeachers.filter((t) => {
+      const hay = `${t.first_name ?? ''} ${t.last_name ?? ''} ${t.username ?? ''} ${t.email ?? ''}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }, [allTeachers, teacherSearch]);
+
+  const filteredStudents = useMemo(() => {
+    const q = studentSearch.trim().toLowerCase();
+    if (!q) return allStudents;
+    return allStudents.filter((s) => {
+      const hay = `${s.first_name ?? ''} ${s.last_name ?? ''} ${s.username ?? ''} ${s.email ?? ''}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }, [allStudents, studentSearch]);
 
   function toggleTeacher(teacherId) {
-    setSelectedTeacherIds((prev) =>
-      prev.includes(teacherId) ? prev.filter((id) => id !== teacherId) : [...prev, teacherId]
-    );
+    userTouchedTeachersRef.current = true;
+    setSelectedTeacherIds((prev) => {
+      const current = normalizeIdList(prev);
+      const key = String(teacherId);
+      const exists = current.some((id) => String(id) === key);
+      return exists
+        ? current.filter((id) => String(id) !== key)
+        : [...current, teacherId];
+    });
+  }
+
+  function toggleStudent(studentId) {
+    userTouchedStudentsRef.current = true;
+    setSelectedStudentIds((prev) => {
+      const current = normalizeIdList(prev);
+      const key = String(studentId);
+      const exists = current.some((id) => String(id) === key);
+      return exists
+        ? current.filter((id) => String(id) !== key)
+        : [...current, studentId];
+    });
   }
 
   function validate() {
@@ -134,11 +294,12 @@ export default function EditClass({ route, navigation }) {
       schedule: schedule.trim(),
       room: room.trim(),
       status: isActive,
-      teachers: selectedTeacherIds,
+      teachers: normalizeIdList(selectedTeacherIds),
+      students: normalizeIdList(selectedStudentIds),
     };
 
     try {
-      await api.patch(`/admin/update_class/${course.id}/`, payload);
+      await api.patch(`/admin/update_class/${courseId}/`, payload);
       notify('Saved', 'Course details updated.', () => navigation.goBack());
     } catch (err) {
       console.error(err?.response?.data || err);
@@ -170,7 +331,7 @@ export default function EditClass({ route, navigation }) {
   async function handleConfirmDelete() {
     setDeleting(true);
     try {
-      await api.delete(`/admin/update_class/${course.id}/`);
+      await api.delete(`/admin/update_class/${courseId}/`);
       navigation.reset({ index: 0, routes: [{ name: 'ManageCourses' }] });
     } catch (err) {
       console.error(err?.response?.data || err);
@@ -183,6 +344,9 @@ export default function EditClass({ route, navigation }) {
       setDeleting(false);
     }
   }
+
+  const normalizedTeacherIds = normalizeIdList(selectedTeacherIds);
+  const normalizedStudentIds = normalizeIdList(selectedStudentIds);
 
   return (
     <SafeAreaView style={styles.safe} edges={['top', 'bottom', 'left', 'right']}>
@@ -209,7 +373,9 @@ export default function EditClass({ route, navigation }) {
         <View style={styles.headerRight}>
           <View style={styles.adminBadgeContainer}>
             <View style={styles.onlineDot} />
-            <Text style={styles.adminBadgeText}>{admin?.first_name} {admin?.last_name}</Text>
+            <Text style={styles.adminBadgeText}>
+              {admin?.first_name} {admin?.last_name}
+            </Text>
           </View>
           <Pressable onPress={handleSignOut} style={styles.logoutButton}>
             <Ionicons name="log-out-outline" size={26} color={colors.textOnPrimary} />
@@ -292,38 +458,35 @@ export default function EditClass({ route, navigation }) {
               </View>
             </View>
 
-            {/* Teachers — check/uncheck to assign or remove. */}
-            <View style={styles.card}>
-              <Text style={styles.fieldLabel}>Teachers</Text>
-              {teachersLoading ? (
-                <ActivityIndicator color={colors.primary} style={{ marginTop: 8 }} />
-              ) : teachersError ? (
-                <Text style={styles.fieldErrorText}>{teachersError}</Text>
-              ) : allTeachers.length === 0 ? (
-                <Text style={styles.teacherReadOnlyText}>No teachers found.</Text>
-              ) : (
-                <View style={{ marginTop: 8, gap: 4 }}>
-                  {allTeachers.map((teacher) => {
-                    const selected = selectedTeacherIds.includes(teacher.id);
-                    const name = `${teacher.first_name ?? ''} ${teacher.last_name ?? ''}`.trim() || teacher.email;
-                    return (
-                      <Pressable
-                        key={teacher.id}
-                        onPress={() => toggleTeacher(teacher.id)}
-                        style={styles.teacherRow}
-                      >
-                        <Ionicons
-                          name={selected ? 'checkbox' : 'square-outline'}
-                          size={20}
-                          color={selected ? colors.primary : colors.textMuted}
-                        />
-                        <Text style={styles.teacherRowText}>{name}</Text>
-                      </Pressable>
-                    );
-                  })}
-                </View>
-              )}
-            </View>
+            {/* Teachers */}
+            <RosterSection
+              title="Teachers"
+              selectedCount={normalizedTeacherIds.length}
+              search={teacherSearch}
+              onChangeSearch={setTeacherSearch}
+              searchPlaceholder="Search teachers by name or username..."
+              loading={teachersLoading}
+              error={teachersError}
+              items={filteredTeachers}
+              selectedIds={normalizedTeacherIds}
+              onToggle={toggleTeacher}
+              emptyText={teacherSearch ? 'No teachers match your search.' : 'No teachers found.'}
+            />
+
+            {/* Students */}
+            <RosterSection
+              title="Students"
+              selectedCount={normalizedStudentIds.length}
+              search={studentSearch}
+              onChangeSearch={setStudentSearch}
+              searchPlaceholder="Search students by name or username..."
+              loading={studentsLoading}
+              error={studentsError}
+              items={filteredStudents}
+              selectedIds={normalizedStudentIds}
+              onToggle={toggleStudent}
+              emptyText={studentSearch ? 'No students match your search.' : 'No students found.'}
+            />
 
             <Pressable
               style={[styles.primaryButton, submitting && styles.primaryButtonDisabled]}
@@ -374,6 +537,85 @@ export default function EditClass({ route, navigation }) {
         </View>
       )}
     </SafeAreaView>
+  );
+}
+
+function RosterSection({
+  title,
+  selectedCount,
+  search,
+  onChangeSearch,
+  searchPlaceholder,
+  loading,
+  error,
+  items,
+  selectedIds,
+  onToggle,
+  emptyText,
+}) {
+  const selectedSet = useMemo(
+    () => new Set(normalizeIdList(selectedIds).map((id) => String(id))),
+    [selectedIds]
+  );
+
+  return (
+    <View style={styles.card}>
+      <View style={styles.rosterHeader}>
+        <Text style={styles.fieldLabel}>
+          {title} ({selectedCount} selected)
+        </Text>
+        {search ? (
+          <Pressable onPress={() => onChangeSearch('')} hitSlop={8}>
+            <Text style={styles.clearLink}>Clear</Text>
+          </Pressable>
+        ) : null}
+      </View>
+
+      <View style={styles.searchBox}>
+        <Ionicons name="search" size={18} color={colors.textMuted} />
+        <TextInput
+          style={styles.searchInput}
+          value={search}
+          onChangeText={onChangeSearch}
+          placeholder={searchPlaceholder}
+          placeholderTextColor={colors.placeholder}
+          autoCapitalize="none"
+        />
+      </View>
+
+      {loading ? (
+        <ActivityIndicator color={colors.primary} style={{ marginTop: 12 }} />
+      ) : error ? (
+        <Text style={styles.fieldErrorText}>{error}</Text>
+      ) : items.length === 0 ? (
+        <Text style={styles.emptyRosterText}>{emptyText}</Text>
+      ) : (
+        <ScrollView style={styles.rosterList} nestedScrollEnabled keyboardShouldPersistTaps="handled">
+          {items.map((person) => {
+            const selected = selectedSet.has(String(person.id));
+            return (
+              <Pressable
+                key={person.id}
+                onPress={() => onToggle(person.id)}
+                style={[styles.personRow, selected && styles.personRowSelected]}
+              >
+                <Ionicons
+                  name={selected ? 'checkbox' : 'square-outline'}
+                  size={20}
+                  color={selected ? colors.primary : colors.textMuted}
+                />
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.personName}>{formatUserLabel(person)}</Text>
+                  {person.username ? (
+                    <Text style={styles.personSub}>@{person.username}</Text>
+                  ) : null}
+                </View>
+              </Pressable>
+            );
+          })}
+        </ScrollView>
+      )}
+    </View>
   );
 }
 
@@ -431,7 +673,7 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: colors.border,
     padding: spacing.lg + 4,
-    marginBottom: spacing.xl + 4,
+    marginBottom: spacing.lg,
   },
 
   row2: { flexDirection: 'row', gap: spacing.lg },
@@ -463,9 +705,33 @@ const styles = StyleSheet.create({
   },
   statusHint: { fontSize: fonts.sizes.subtitle - 1, fontWeight: '700', color: colors.text, marginTop: 2 },
 
-  teacherReadOnlyText: { fontSize: fonts.sizes.subtitle - 1, fontWeight: '600', color: colors.text, marginTop: spacing.xs + 2 },
-  teacherRow: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm + 2, paddingVertical: spacing.sm },
-  teacherRowText: { fontSize: fonts.sizes.subtitle - 1, fontWeight: '600', color: colors.text },
+  rosterHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: spacing.xs },
+  clearLink: { fontSize: fonts.sizes.caption, fontWeight: '700', color: colors.primary },
+  searchBox: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    borderWidth: 1,
+    borderColor: colors.inputBorder,
+    borderRadius: radii.md,
+    paddingHorizontal: spacing.md,
+    backgroundColor: colors.background,
+    marginBottom: spacing.sm,
+  },
+  searchInput: { flex: 1, paddingVertical: spacing.sm + 2, fontSize: fonts.sizes.body, color: colors.text },
+  rosterList: { maxHeight: 260 },
+  emptyRosterText: { fontSize: fonts.sizes.body, color: colors.textMuted, paddingVertical: spacing.sm },
+  personRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm + 2,
+    paddingVertical: spacing.sm,
+    paddingHorizontal: spacing.xs + 2,
+    borderRadius: radii.sm,
+  },
+  personRowSelected: { backgroundColor: colors.primaryLight },
+  personName: { fontSize: fonts.sizes.subtitle - 1, fontWeight: '600', color: colors.text },
+  personSub: { fontSize: fonts.sizes.caption, color: colors.textMuted },
 
   primaryButton: {
     backgroundColor: colors.primary,

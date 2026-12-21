@@ -29,6 +29,7 @@ urlpatterns = [
     
     # Admin Views
     path("admin/classes/", ClassesList.as_view(), name="admin_classes"),
+    path("admin/classes/bulk-import/", BulkImportClassesView.as_view(), name="admin_bulk_import_classes"),  
     path("admin/update_class/<int:id>/", UpdateClassView.as_view(), name="admin_update_class"),
 
     path("admin/teacher/<int:id>/", TeacherDetailView.as_view(), name="admin_teacher_detail"),
@@ -44,7 +45,7 @@ urlpatterns = [
 
     path('admin/users/lookup/', UserLookupView.as_view(), name="admin_user_lookup"),
     path('admin/users/upsert/', UpsertUserView.as_view(), name="admin_upsert_user"),
-
+    
     ##Mysteries of Life
     path("old_create_class_accounts/", CreateClassAccounts.as_view(), name="old_create_class_accounts"), ## For some reason deleting this breaks stuff. .  .
 

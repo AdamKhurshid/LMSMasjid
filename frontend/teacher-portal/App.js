@@ -27,6 +27,7 @@ import EditClass from './admin-portal/EditClass';
 import AdminStudentRoster from './admin-portal/AdminStudentRoster';
 import ManageUsers from './admin-portal/ManageUsers';
 import AddUser from './admin-portal/AddUser';
+import BulkLoader from './admin-portal/BulkLoader';
 
 const Stack = createNativeStackNavigator();
 
@@ -96,6 +97,7 @@ function AppStack({ user, userError, onRetryUser }) {
       <Stack.Screen name="AdminStudentRoster" component={AdminStudentRoster} />
       <Stack.Screen name="ManageUsers" component={ManageUsers} />
       <Stack.Screen name="AddUser" component={AddUser} />
+      <Stack.Screen name="BulkLoader" component={BulkLoader} />
     </Stack.Navigator>
   );
 }

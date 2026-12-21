@@ -133,6 +133,15 @@ export default function ManageCourses({ navigation }) {
               <Ionicons name="add-circle-outline" size={18} color="#FFFFFF" />
               <Text style={styles.createClassButtonText}>Add Course</Text>
             </Pressable>
+
+            <Pressable
+              style={styles.createClassButton}
+              onPress={() => navigation.navigate('BulkLoader')}
+            >
+              <Ionicons name="duplicate-outline" size={18} color="#FFFFFF" />
+              <Text style={styles.createClassButtonText}>Bulk Add Courses</Text>
+            </Pressable>
+
           </View>
 
           {loading ? (

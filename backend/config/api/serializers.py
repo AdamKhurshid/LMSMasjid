@@ -79,19 +79,41 @@ class ClassSerializer(serializers.ModelSerializer):
 
     def get_status(self, obj):
         return "active" if obj.status else "inactive"
-
+        
 class UpdateClassSerializer(serializers.ModelSerializer):
     class Meta:
         model = Class
-        fields = ["class_name", "program", "schedule", "room", "status"]
+        fields = [
+            "class_name",
+            "program",
+            "schedule",
+            "room",
+            "status",
+            "teachers",
+            "students",
+        ]
 
-        extra_kwargs = {
-            "class_name": {"required": False, "allow_blank": True},
-            "program": {"required": False, "allow_blank": True},
-            "schedule": {"required": False, "allow_blank": True},
-            "room": {"required": False, "allow_blank": True},
-            "status": {"required": False},
-        }
+    def update(self, instance, validated_data):
+        teachers = validated_data.pop("teachers", None)
+        students = validated_data.pop("students", None)
+
+        for attr, value in validated_data.items():
+            setattr(instance, attr, value)
+
+        if teachers is not None:
+            # If Class.teachers is a JSONField:
+            instance.teachers = teachers
+            # If Class.teachers is a ManyToManyField instead, use:
+            # instance.teachers.set(teachers)
+
+        if students is not None:
+            # If Class.students is a JSONField:
+            instance.students = students
+            # If Class.students is a ManyToManyField instead, use:
+            # instance.students.set(students)
+
+        instance.save()
+        return instance
 
 class AnnouncementSerializer(serializers.ModelSerializer):
     id = serializers.IntegerField(source="announcement_id", read_only=True)
