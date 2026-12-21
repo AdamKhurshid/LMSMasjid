@@ -1,13 +1,13 @@
 // screens/CreateClassAccountsScreen.js
 // -----------------------------------------------------------------------------
-// Al-Hidaya — Create Class & Student Accounts
+// Al-Hidaya — Create Class & Accounts
 //
-// Lets a teacher create a new Class and, in the same submission, bulk-create
-// student accounts (first name / last name / email) attached to that class.
-// Matches the bronze/white theme + patterns used in DashboardScreen.js.
+// Lets a user create a new Class and attach unlimited Teachers and Students,
+// either by picking existing accounts (with live search filtering) or creating
+// new ones (with collision/duplicate checks matching AddUser).
 // -----------------------------------------------------------------------------
 
-import { useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   View,
   Text,
@@ -21,6 +21,8 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import api from '../api.js';
+import PasswordStrength from '../components/PasswordStrength';
+import { isValidEmail, validatePassword } from '../constants/validation';
 
 const BRONZE_COLORS = {
   bronzeDeep: '#3E3122',
@@ -37,7 +39,44 @@ const BRONZE_COLORS = {
   success: '#01885B',
 };
 
-const emptyStudent = () => ({ first_name: '', last_name: '', email: '' });
+const emptyTeacherRow = () => ({
+  mode: 'existing', // 'existing' | 'new'
+  existing: null,
+  search: '',
+  dropdownOpen: false,
+  first_name: '',
+  last_name: '',
+  username: '',
+  email: '',
+  password: '',
+  confirm: '',
+  existingMatch: null,
+  checking: false,
+});
+
+const emptyStudentRow = () => ({
+  mode: 'existing', // 'existing' | 'new'
+  existing: null,
+  search: '',
+  dropdownOpen: false,
+  first_name: '',
+  last_name: '',
+  existingMatch: null,
+  checking: false,
+});
+
+function isTeacherUser(u) {
+  return u?.role === 0 || u?.role === 'Teacher';
+}
+
+function isStudentUser(u) {
+  return u?.role === 2 || u?.role === 'Student';
+}
+
+function userDisplayName(u) {
+  const full = `${u?.first_name ?? ''} ${u?.last_name ?? ''}`.trim();
+  return full || u?.username || `User #${u?.id}`;
+}
 
 export default function CreateClassAccountsScreen({ navigation }) {
   // --- Class fields ---
@@ -46,92 +85,303 @@ export default function CreateClassAccountsScreen({ navigation }) {
   const [schedule, setSchedule] = useState('');
   const [room, setRoom] = useState('');
 
-  // --- Student rows ---
-  const [students, setStudents] = useState([emptyStudent()]);
+  // Duplicate class detection
+  const [allClasses, setAllClasses] = useState([]);
+  const [duplicateClass, setDuplicateClass] = useState(null);
+  const [checkingClassName, setCheckingClassName] = useState(false);
+
+  // Directory users for searchable dropdowns
+  const [allTeachers, setAllTeachers] = useState([]);
+  const [allStudents, setAllStudents] = useState([]);
+  const [directoryLoading, setDirectoryLoading] = useState(false);
+
+  // --- Teacher & Student rows ---
+  const [teachers, setTeachers] = useState([emptyTeacherRow()]);
+  const [students, setStudents] = useState([emptyStudentRow()]);
 
   // --- UI state ---
   const [submitting, setSubmitting] = useState(false);
   const [errors, setErrors] = useState({});
-  const [result, setResult] = useState(null); // holds created accounts after success
+  const [result, setResult] = useState(null);
 
-  function updateStudent(index, field, value) {
-    setStudents((prev) => {
-      const next = [...prev];
-      next[index] = { ...next[index], [field]: value };
-      return next;
-    });
+
+  // Current user's role (1 = Admin)
+  const [role, setRole] = useState(null);
+
+  useEffect(() => {
+    let isMounted = true;
+
+    async function fetchUser() {
+      try {
+        const response = await api.get('/current_user/');
+        if (isMounted) {
+          setRole(Number(response.data?.role_id));
+        }
+      } catch (error) {
+        console.error('Failed to fetch user:', error);
+      }
+    }
+
+    fetchUser();
+
+    return () => {
+      isMounted = false;
+    };
+  }, []);
+
+  // Used for duplicate-user lookup tracking
+  const lookupSeqRef = useRef({});
+
+  const loadDirectory = useCallback(async () => {
+    setDirectoryLoading(true);
+    try {
+      const [classesRes, usersRes] = await Promise.allSettled([
+        api.get('/admin/classes/'),
+        api.get('/admin/users/'),
+      ]);
+
+      if (classesRes.status === 'fulfilled') {
+        setAllClasses(Array.isArray(classesRes.value.data) ? classesRes.value.data : []);
+      }
+      if (usersRes.status === 'fulfilled') {
+        const raw = usersRes.value.data;
+        const list = Array.isArray(raw) ? raw : raw?.users ?? [];
+        setAllTeachers(list.filter(isTeacherUser));
+        setAllStudents(list.filter(isStudentUser));
+      }
+    } catch (err) {
+      console.error(err);
+    } finally {
+      setDirectoryLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadDirectory();
+  }, [loadDirectory]);
+
+  // Check if className already exists
+  useEffect(() => {
+    const target = className.trim().toLowerCase();
+    if (!target) {
+      setDuplicateClass(null);
+      setCheckingClassName(false);
+      return;
+    }
+
+    setCheckingClassName(true);
+    const timer = setTimeout(() => {
+      const match = allClasses.find((c) => {
+        const label = (c?.class_name ?? c?.title ?? c?.name ?? '').trim().toLowerCase();
+        return label === target;
+      });
+      setDuplicateClass(match ?? null);
+      setCheckingClassName(false);
+    }, 200);
+
+    return () => clearTimeout(timer);
+  }, [className, allClasses]);
+
+  const runDuplicateLookup = useCallback((group, index, role, first, last) => {
+    const key = `${group}-${index}`;
+    const trimmedFirst = (first || '').trim();
+    const trimmedLast = (last || '').trim();
+
+    if (!trimmedFirst || !trimmedLast) {
+      const setter = group === 'teacher' ? setTeachers : setStudents;
+      setter((prev) =>
+        prev.map((row, i) => (i === index ? { ...row, existingMatch: null, checking: false } : row))
+      );
+      return;
+    }
+
+    const seq = (lookupSeqRef.current[key] || 0) + 1;
+    lookupSeqRef.current[key] = seq;
+
+    const setter = group === 'teacher' ? setTeachers : setStudents;
+    setter((prev) => prev.map((row, i) => (i === index ? { ...row, checking: true } : row)));
+
+    setTimeout(async () => {
+      try {
+        const res = await api.get('/admin/users/lookup/', {
+          params: { first_name: trimmedFirst, last_name: trimmedLast, role },
+        });
+        if (lookupSeqRef.current[key] !== seq) return;
+        const match = res.data?.exists ? res.data.user ?? { id: res.data.id } : null;
+        setter((prev) =>
+          prev.map((row, i) => (i === index ? { ...row, existingMatch: match, checking: false } : row))
+        );
+      } catch (err) {
+        if (lookupSeqRef.current[key] !== seq) return;
+        console.error('Lookup failed:', err);
+        setter((prev) =>
+          prev.map((row, i) => (i === index ? { ...row, existingMatch: null, checking: false } : row))
+        );
+      }
+    }, 350);
+  }, []);
+
+  function updateTeacherRow(index, patch) {
+    setTeachers((prev) => prev.map((row, i) => (i === index ? { ...row, ...patch } : row)));
+  }
+
+  function addTeacherRow() {
+    setTeachers((prev) => [...prev, emptyTeacherRow()]);
+  }
+
+  function removeTeacherRow(index) {
+    setTeachers((prev) => (prev.length === 1 ? prev : prev.filter((_, i) => i !== index)));
+  }
+
+  function updateStudentRow(index, patch) {
+    setStudents((prev) => prev.map((row, i) => (i === index ? { ...row, ...patch } : row)));
   }
 
   function addStudentRow() {
-    setStudents((prev) => [...prev, emptyStudent()]);
+    setStudents((prev) => [...prev, emptyStudentRow()]);
   }
 
   function removeStudentRow(index) {
-    setStudents((prev) => {
-      if (prev.length === 1) return prev; // always keep at least 1 row
-      return prev.filter((_, i) => i !== index);
-    });
+    setStudents((prev) => (prev.length === 1 ? prev : prev.filter((_, i) => i !== index)));
   }
 
-  function validate() {
-    const newErrors = {};
-
-    if (!className.trim()) newErrors.className = 'Class name is required.';
-    if (!program.trim()) newErrors.program = 'Program is required.';
-    if (!schedule.trim()) newErrors.schedule = 'Schedule is required.';
-    if (!room.trim()) newErrors.room = 'Room is required.';
-
-    const studentErrors = students.map((s) => {
-      const rowErr = {};
-      if (!s.first_name.trim()) rowErr.first_name = 'Required';
-      if (!s.last_name.trim()) rowErr.last_name = 'Required';
-      return rowErr;
+  const filterUsers = useCallback((list, query) => {
+    const q = (query || '').trim().toLowerCase();
+    if (!q) return list;
+    return list.filter((u) => {
+      const hay = `${u.first_name ?? ''} ${u.last_name ?? ''} ${u.username ?? ''} ${u.email ?? ''}`.toLowerCase();
+      return hay.includes(q);
     });
+  }, []);
 
-    if (studentErrors.some((e) => Object.keys(e).length > 0)) {
-      newErrors.students = studentErrors;
-    }
+  const teacherErrorsList = useMemo(() => errors.teachers || [], [errors.teachers]);
+  const studentErrorsList = useMemo(() => errors.students || [], [errors.students]);
 
-    setErrors(newErrors);
-    return Object.keys(newErrors).length === 0;
+  function validate() {
+    const next = {};
+
+    if (!className.trim()) next.className = 'Class name is required.';
+    if (duplicateClass) next.className = 'A class with this name already exists.';
+    if (!program.trim()) next.program = 'Program is required.';
+    if (!schedule.trim()) next.schedule = 'Schedule is required.';
+    if (!room.trim()) next.room = 'Room is required.';
+
+    const tErrs = teachers.map((t) => {
+      const e = {};
+      if (t.mode === 'existing') {
+        if (!t.existing) e.existing = 'Select an existing teacher.';
+      } else {
+        if (!t.first_name.trim()) e.first_name = 'Required';
+        if (!t.last_name.trim()) e.last_name = 'Required';
+        if (!t.username.trim()) e.username = 'Username is required.';
+        if (!t.email.trim()) {
+          e.email = 'Email is required.';
+        } else if (!isValidEmail(t.email.trim())) {
+          e.email = 'Enter a valid email.';
+        }
+        const pwErr = validatePassword(t.password);
+        if (pwErr) e.password = pwErr;
+        if (!t.confirm) {
+          e.confirm = 'Confirm password.';
+        } else if (t.confirm !== t.password) {
+          e.confirm = 'Passwords do not match.';
+        }
+      }
+      return e;
+    });
+    if (tErrs.some((e) => Object.keys(e).length > 0)) next.teachers = tErrs;
+
+    const sErrs = students.map((s) => {
+      const e = {};
+      if (s.mode === 'existing') {
+        if (!s.existing) e.existing = 'Select an existing student.';
+      } else {
+        if (!s.first_name.trim()) e.first_name = 'Required';
+        if (!s.last_name.trim()) e.last_name = 'Required';
+      }
+      return e;
+    });
+    if (sErrs.some((e) => Object.keys(e).length > 0)) next.students = sErrs;
+
+    setErrors(next);
+    return Object.keys(next).length === 0;
   }
 
   async function handleSubmit() {
+    if (duplicateClass) {
+      Alert.alert(
+        'Class already exists',
+        'This class already exists! Click here to edit it!',
+        [
+          { text: 'Cancel', style: 'cancel' },
+          { text: 'Edit Class', onPress: () => navigation.navigate('EditClass', { course: duplicateClass }) },
+        ]
+      );
+      return;
+    }
+
     if (!validate()) return;
 
     setSubmitting(true);
     setResult(null);
 
-    const payload = {
-      class_name: className.trim(),
-      program: program.trim(),
-      schedule: schedule.trim(),
-      room: room.trim(),
-      first_names: students.map((s) => s.first_name.trim()),
-      last_names: students.map((s) => s.last_name.trim()),
-      emails: students.map((s) => s.email.trim() || ""),
-    };
-
     try {
+      // 1. Upsert any new teachers first so we have their IDs
+      const resolvedTeacherIds = [];
+      for (let i = 0; i < teachers.length; i++) {
+        const t = teachers[i];
+        if (t.mode === 'existing') {
+          resolvedTeacherIds.push(t.existing.id);
+        } else {
+          const payload = {
+            role: 'Teacher',
+            first_name: t.first_name.trim(),
+            last_name: t.last_name.trim(),
+            username: t.username.trim(),
+            email: t.email.trim(),
+            password: t.password,
+          };
+          const endpoint = t.existingMatch ? '/admin/users/upsert/' : '/admin/users/create/';
+          const res = t.existingMatch
+            ? await api.put(endpoint, payload)
+            : await api.post(endpoint, payload);
+          resolvedTeacherIds.push(res.data.id);
+        }
+      }
+
+      // 2. Separate existing student IDs and new students to bulk-create
+      const existingStudentIds = students
+        .filter((s) => s.mode === 'existing' && s.existing)
+        .map((s) => s.existing.id);
+
+      const newStudents = students.filter((s) => s.mode === 'new');
+
+      const payload = {
+        class_name: className.trim(),
+        program: program.trim(),
+        schedule: schedule.trim(),
+        room: room.trim(),
+        teacher_ids: resolvedTeacherIds,
+        existing_student_ids: existingStudentIds,
+        first_names: newStudents.map((s) => s.first_name.trim()),
+        last_names: newStudents.map((s) => s.last_name.trim()),
+      };
+
       const response = await api.post('/create_class_accounts/', payload);
       setResult(response.data?.created || []);
     } catch (err) {
       console.error(err?.response?.data || err);
+      const fieldErrors = err?.response?.data?.errors;
       const message =
         err?.response?.data?.error ||
         err?.response?.data?.detail ||
-        'Could not create the class and accounts. Please try again.';
+        (fieldErrors ? 'Please check for duplicate username or email collisions.' : 'Could not create the class and accounts.');
       Alert.alert('Something went wrong', message);
     } finally {
       setSubmitting(false);
     }
   }
 
-  function handleDoneViewResult() {
-    navigation.goBack();
-  }
-
-  // --- Success screen: show created usernames/IDs ---
   if (result) {
     return (
       <SafeAreaView style={styles.safe} edges={['top', 'bottom', 'left', 'right']}>
@@ -148,15 +398,14 @@ export default function CreateClassAccountsScreen({ navigation }) {
             <MaterialCommunityIcons name="check-circle" size={40} color={BRONZE_COLORS.success} />
             <Text style={styles.successTitle}>Class &amp; accounts created</Text>
             <Text style={styles.successSubtitle}>
-              {result.length} student {result.length === 1 ? 'account' : 'accounts'} created for{' '}
-              {className}.
+              {result.length} new student {result.length === 1 ? 'account' : 'accounts'} created for {className}.
             </Text>
           </View>
 
           <View style={styles.resultCard}>
             <Text style={styles.resultCardTitle}>Login credentials</Text>
             <Text style={styles.resultCardHint}>
-              Share these with each student. Default password: studentpass
+              Share these with each new student. Default password: studentpass
             </Text>
 
             {result.map((r, i) => (
@@ -172,7 +421,7 @@ export default function CreateClassAccountsScreen({ navigation }) {
             ))}
           </View>
 
-          <Pressable style={styles.primaryButton} onPress={handleDoneViewResult}>
+          <Pressable style={styles.primaryButton} onPress={() => navigation.goBack()}>
             <Text style={styles.primaryButtonText}>Done</Text>
           </Pressable>
         </ScrollView>
@@ -180,7 +429,6 @@ export default function CreateClassAccountsScreen({ navigation }) {
     );
   }
 
-  // --- Main form ---
   return (
     <SafeAreaView style={styles.safe} edges={['top', 'bottom', 'left', 'right']}>
       <View style={styles.header}>
@@ -206,6 +454,38 @@ export default function CreateClassAccountsScreen({ navigation }) {
             placeholder="e.g. Quran Memorization A"
             error={errors.className}
           />
+          {checkingClassName && (
+            <View style={styles.lookupRow}>
+              <ActivityIndicator size="small" color={BRONZE_COLORS.bronzeBright} />
+              <Text style={styles.hintText}>Checking class name…</Text>
+            </View>
+          )}
+          {duplicateClass && role == 1 && (
+            console.log("Admin found duplicate"),
+            <Pressable
+              style={styles.duplicateBanner}
+              onPress={() => navigation.navigate('EditClass', { course: duplicateClass })}
+            >
+              <Ionicons name="alert-circle" size={20} color={BRONZE_COLORS.badgeText} />
+              <Text style={styles.duplicateBannerText}>
+                This class already exists! Click here to edit it!
+              </Text>
+              <Ionicons name="chevron-forward" size={18} color={BRONZE_COLORS.badgeText} />
+            </Pressable>
+          )}
+          {duplicateClass && role != 1 && (
+            <Pressable
+              style={styles.duplicateBanner}
+              onPress={() => navigation.navigate('CreateClassAccounts', { course: duplicateClass })}
+            >
+              <Ionicons name="alert-circle" size={20} color={BRONZE_COLORS.badgeText} />
+              <Text style={styles.duplicateBannerText}>
+                This class already exists
+              </Text>
+              <Ionicons name="chevron-forward" size={18} color={BRONZE_COLORS.badgeText} />
+            </Pressable>
+          )}
+
           <Field
             label="Program"
             value={program}
@@ -235,6 +515,147 @@ export default function CreateClassAccountsScreen({ navigation }) {
           </View>
         </View>
 
+        {/* Teachers */}
+        <View style={styles.sectionHeaderRow}>
+          <View style={styles.sectionTitleIndicator} />
+          <Text style={styles.sectionTitleText}>Teachers</Text>
+        </View>
+
+        {teachers.map((teacher, index) => {
+          const rowErr = teacherErrorsList[index] || {};
+          const matches = filterUsers(allTeachers, teacher.search);
+          const fullName = `${teacher.first_name.trim()} ${teacher.last_name.trim()}`.trim();
+
+          return (
+            <View key={`teacher-${index}`} style={styles.personCard}>
+              <View style={styles.personCardHeader}>
+                <Text style={styles.personCardHeading}>Teacher {index + 1}</Text>
+                {teachers.length > 1 && (
+                  <Pressable onPress={() => removeTeacherRow(index)} hitSlop={10}>
+                    <Ionicons name="trash-outline" size={20} color={BRONZE_COLORS.danger} />
+                  </Pressable>
+                )}
+              </View>
+
+              <ModeToggle
+                mode={teacher.mode}
+                existingLabel="Existing Teacher"
+                newLabel="New Teacher"
+                onChange={(mode) =>
+                  updateTeacherRow(index, {
+                    mode,
+                    existing: null,
+                    dropdownOpen: false,
+                    existingMatch: null,
+                  })
+                }
+              />
+
+              {teacher.mode === 'existing' ? (
+                <SearchableUserPicker
+                  placeholder="Type to filter teachers..."
+                  valueText={teacher.existing ? userDisplayName(teacher.existing) : teacher.search}
+                  open={teacher.dropdownOpen}
+                  loading={directoryLoading}
+                  items={matches}
+                  error={rowErr.existing}
+                  onToggleOpen={() => updateTeacherRow(index, { dropdownOpen: !teacher.dropdownOpen })}
+                  onChangeSearch={(text) =>
+                    updateTeacherRow(index, { search: text, existing: null, dropdownOpen: true })
+                  }
+                  onSelect={(user) =>
+                    updateTeacherRow(index, {
+                      existing: user,
+                      search: userDisplayName(user),
+                      dropdownOpen: false,
+                    })
+                  }
+                />
+              ) : (
+                <>
+                  <View style={styles.row2}>
+                    <View style={styles.row2Item}>
+                      <Field
+                        label="First Name"
+                        value={teacher.first_name}
+                        onChangeText={(t) => {
+                          updateTeacherRow(index, { first_name: t });
+                          runDuplicateLookup('teacher', index, 'Teacher', t, teacher.last_name);
+                        }}
+                        placeholder="First name"
+                        error={rowErr.first_name}
+                      />
+                    </View>
+                    <View style={styles.row2Item}>
+                      <Field
+                        label="Last Name"
+                        value={teacher.last_name}
+                        onChangeText={(t) => {
+                          updateTeacherRow(index, { last_name: t });
+                          runDuplicateLookup('teacher', index, 'Teacher', teacher.first_name, t);
+                        }}
+                        placeholder="Last name"
+                        error={rowErr.last_name}
+                      />
+                    </View>
+                  </View>
+
+                  {teacher.existingMatch && (
+                    <View style={styles.updateBanner}>
+                      <Ionicons name="information-circle" size={18} color={BRONZE_COLORS.badgeText} />
+                      <Text style={styles.updateBannerText}>
+                        {fullName} already exists! Filling this out will update their email, password, etc. Try to use the existing account instead!
+                      </Text>
+                    </View>
+                  )}
+
+                  <Field
+                    label="Username"
+                    value={teacher.username}
+                    onChangeText={(t) => updateTeacherRow(index, { username: t })}
+                    placeholder="Username"
+                    autoCapitalize="none"
+                    error={rowErr.username}
+                  />
+                  <Field
+                    label="Email"
+                    value={teacher.email}
+                    onChangeText={(t) => updateTeacherRow(index, { email: t })}
+                    placeholder="teacher@al-hidaya.org"
+                    keyboardType="email-address"
+                    autoCapitalize="none"
+                    error={rowErr.email}
+                  />
+                  <Field
+                    label="Password"
+                    value={teacher.password}
+                    onChangeText={(t) => updateTeacherRow(index, { password: t })}
+                    placeholder="Create a strong password"
+                    secureTextEntry
+                    autoCapitalize="none"
+                    error={rowErr.password}
+                  />
+                  {teacher.password ? <PasswordStrength password={teacher.password} /> : null}
+                  <Field
+                    label="Confirm Password"
+                    value={teacher.confirm}
+                    onChangeText={(t) => updateTeacherRow(index, { confirm: t })}
+                    placeholder="Re-enter password"
+                    secureTextEntry
+                    autoCapitalize="none"
+                    error={rowErr.confirm}
+                  />
+                </>
+              )}
+            </View>
+          );
+        })}
+
+        <Pressable style={styles.addRowButton} onPress={addTeacherRow}>
+          <Ionicons name="add-circle-outline" size={20} color={BRONZE_COLORS.bronzeBright} />
+          <Text style={styles.addRowButtonText}>Add Teacher</Text>
+        </Pressable>
+
         {/* Students */}
         <View style={styles.sectionHeaderRow}>
           <View style={styles.sectionTitleIndicator} />
@@ -242,11 +663,14 @@ export default function CreateClassAccountsScreen({ navigation }) {
         </View>
 
         {students.map((student, index) => {
-          const rowError = errors.students?.[index] || {};
+          const rowErr = studentErrorsList[index] || {};
+          const matches = filterUsers(allStudents, student.search);
+          const fullName = `${student.first_name.trim()} ${student.last_name.trim()}`.trim();
+
           return (
-            <View key={index} style={styles.studentCard}>
-              <View style={styles.studentCardHeader}>
-                <Text style={styles.studentCardHeading}>Student {index + 1}</Text>
+            <View key={`student-${index}`} style={styles.personCard}>
+              <View style={styles.personCardHeader}>
+                <Text style={styles.personCardHeading}>Student {index + 1}</Text>
                 {students.length > 1 && (
                   <Pressable onPress={() => removeStudentRow(index)} hitSlop={10}>
                     <Ionicons name="trash-outline" size={20} color={BRONZE_COLORS.danger} />
@@ -254,49 +678,95 @@ export default function CreateClassAccountsScreen({ navigation }) {
                 )}
               </View>
 
-              <View style={styles.row2}>
-                <View style={styles.row2Item}>
-                  <Field
-                    label="First Name"
-                    value={student.first_name}
-                    onChangeText={(t) => updateStudent(index, 'first_name', t)}
-                    placeholder="First name"
-                    error={rowError.first_name}
-                  />
-                </View>
-                <View style={styles.row2Item}>
-                  <Field
-                    label="Last Name"
-                    value={student.last_name}
-                    onChangeText={(t) => updateStudent(index, 'last_name', t)}
-                    placeholder="Last name"
-                    error={rowError.last_name}
-                  />
-                </View>
-              </View>
-
-              <Field
-                label="Email"
-                value={student.email}
-                onChangeText={(t) => updateStudent(index, 'email', t)}
-                placeholder="student@example.com"
-                keyboardType="email-address"
-                autoCapitalize="none"
-                error={rowError.email}
+              <ModeToggle
+                mode={student.mode}
+                existingLabel="Existing Student"
+                newLabel="New Student"
+                onChange={(mode) =>
+                  updateStudentRow(index, {
+                    mode,
+                    existing: null,
+                    dropdownOpen: false,
+                    existingMatch: null,
+                  })
+                }
               />
+
+              {student.mode === 'existing' ? (
+                <SearchableUserPicker
+                  placeholder="Type to filter students..."
+                  valueText={student.existing ? userDisplayName(student.existing) : student.search}
+                  open={student.dropdownOpen}
+                  loading={directoryLoading}
+                  items={matches}
+                  error={rowErr.existing}
+                  onToggleOpen={() => updateStudentRow(index, { dropdownOpen: !student.dropdownOpen })}
+                  onChangeSearch={(text) =>
+                    updateStudentRow(index, { search: text, existing: null, dropdownOpen: true })
+                  }
+                  onSelect={(user) =>
+                    updateStudentRow(index, {
+                      existing: user,
+                      search: userDisplayName(user),
+                      dropdownOpen: false,
+                    })
+                  }
+                />
+              ) : (
+                <>
+                  <View style={styles.row2}>
+                    <View style={styles.row2Item}>
+                      <Field
+                        label="First Name"
+                        value={student.first_name}
+                        onChangeText={(t) => {
+                          updateStudentRow(index, { first_name: t });
+                          runDuplicateLookup('student', index, 'Student', t, student.last_name);
+                        }}
+                        placeholder="First name"
+                        error={rowErr.first_name}
+                      />
+                    </View>
+                    <View style={styles.row2Item}>
+                      <Field
+                        label="Last Name"
+                        value={student.last_name}
+                        onChangeText={(t) => {
+                          updateStudentRow(index, { last_name: t });
+                          runDuplicateLookup('student', index, 'Student', student.first_name, t);
+                        }}
+                        placeholder="Last name"
+                        error={rowErr.last_name}
+                      />
+                    </View>
+                  </View>
+
+                  {student.existingMatch && (
+                    <View style={styles.updateBanner}>
+                      <Ionicons name="information-circle" size={18} color={BRONZE_COLORS.badgeText} />
+                      <Text style={styles.updateBannerText}>
+                        {fullName} already exists! Updating what classes they are assigned to.
+                      </Text>
+                    </View>
+                  )}
+                </>
+              )}
             </View>
           );
         })}
 
-        <Pressable style={styles.addStudentButton} onPress={addStudentRow}>
+        <Pressable style={styles.addRowButton} onPress={addStudentRow}>
           <Ionicons name="add-circle-outline" size={20} color={BRONZE_COLORS.bronzeBright} />
-          <Text style={styles.addStudentButtonText}>Add Student</Text>
+          <Text style={styles.addRowButtonText}>Add Student</Text>
         </Pressable>
 
         <Pressable
-          style={[styles.primaryButton, submitting && styles.primaryButtonDisabled]}
+          style={[
+            styles.primaryButton,
+            (submitting || Boolean(duplicateClass)) && styles.primaryButtonDisabled,
+          ]}
           onPress={handleSubmit}
-          disabled={submitting}
+          disabled={submitting || Boolean(duplicateClass)}
         >
           {submitting ? (
             <ActivityIndicator color={BRONZE_COLORS.surfaceWhite} />
@@ -309,7 +779,78 @@ export default function CreateClassAccountsScreen({ navigation }) {
   );
 }
 
-/* ---------------- Reusable labeled input ---------------- */
+function ModeToggle({ mode, existingLabel, newLabel, onChange }) {
+  return (
+    <View style={styles.modeRow}>
+      <Pressable
+        style={[styles.modeChip, mode === 'existing' && styles.modeChipActive]}
+        onPress={() => onChange('existing')}
+      >
+        <Text style={[styles.modeChipText, mode === 'existing' && styles.modeChipTextActive]}>
+          {existingLabel}
+        </Text>
+      </Pressable>
+      <Pressable
+        style={[styles.modeChip, mode === 'new' && styles.modeChipActive]}
+        onPress={() => onChange('new')}
+      >
+        <Text style={[styles.modeChipText, mode === 'new' && styles.modeChipTextActive]}>
+          {newLabel}
+        </Text>
+      </Pressable>
+    </View>
+  );
+}
+
+function SearchableUserPicker({
+  placeholder,
+  valueText,
+  open,
+  loading,
+  items,
+  error,
+  onToggleOpen,
+  onChangeSearch,
+  onSelect,
+}) {
+  return (
+    <View style={styles.fieldGroup}>
+      <View style={[styles.searchInputWrap, error && styles.fieldInputError]}>
+        <Ionicons name="search" size={18} color={BRONZE_COLORS.textMuted} />
+        <TextInput
+          style={styles.searchInput}
+          value={valueText}
+          onChangeText={onChangeSearch}
+          placeholder={placeholder}
+          placeholderTextColor="#9CA3AF"
+        />
+        <Pressable onPress={onToggleOpen} hitSlop={8}>
+          <Ionicons name={open ? 'chevron-up' : 'chevron-down'} size={18} color={BRONZE_COLORS.textMuted} />
+        </Pressable>
+      </View>
+
+      {open && (
+        <View style={styles.dropdownBox}>
+          {loading ? (
+            <ActivityIndicator color={BRONZE_COLORS.bronzeBright} style={{ padding: 12 }} />
+          ) : items.length === 0 ? (
+            <Text style={styles.dropdownEmpty}>No matching users.</Text>
+          ) : (
+            items.slice(0, 8).map((u) => (
+              <Pressable key={u.id} style={styles.dropdownItem} onPress={() => onSelect(u)}>
+                <Text style={styles.dropdownItemTitle}>{userDisplayName(u)}</Text>
+                {u.username ? <Text style={styles.dropdownItemSub}>@{u.username}</Text> : null}
+              </Pressable>
+            ))
+          )}
+        </View>
+      )}
+
+      {error ? <Text style={styles.fieldErrorText}>{error}</Text> : null}
+    </View>
+  );
+}
+
 function Field({ label, error, ...inputProps }) {
   return (
     <View style={styles.fieldGroup}>
@@ -358,24 +899,97 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: BRONZE_COLORS.borderLight,
     padding: 20,
-    marginBottom: 28,
+    marginBottom: 24,
   },
 
-  studentCard: {
+  personCard: {
     backgroundColor: BRONZE_COLORS.surfaceWhite,
     borderRadius: 14,
     borderWidth: 1,
     borderColor: BRONZE_COLORS.borderLight,
     padding: 20,
-    marginBottom: 16,
+    marginBottom: 14,
   },
-  studentCardHeader: {
+  personCardHeader: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
     marginBottom: 12,
   },
-  studentCardHeading: { fontSize: 15, fontWeight: '700', color: BRONZE_COLORS.bronzeAccent },
+  personCardHeading: { fontSize: 15, fontWeight: '700', color: BRONZE_COLORS.bronzeAccent },
+
+  modeRow: { flexDirection: 'row', gap: 10, marginBottom: 14 },
+  modeChip: {
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: BRONZE_COLORS.bronzeBright,
+    backgroundColor: BRONZE_COLORS.surfaceWhite,
+  },
+  modeChipActive: { backgroundColor: BRONZE_COLORS.bronzeBright },
+  modeChipText: { fontSize: 13, fontWeight: '700', color: BRONZE_COLORS.bronzeBright },
+  modeChipTextActive: { color: BRONZE_COLORS.surfaceWhite },
+
+  searchInputWrap: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    borderWidth: 1,
+    borderColor: BRONZE_COLORS.borderLight,
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    backgroundColor: BRONZE_COLORS.bgCanvas,
+  },
+  searchInput: { flex: 1, paddingVertical: 12, fontSize: 15, color: BRONZE_COLORS.textDark },
+
+  dropdownBox: {
+    borderWidth: 1,
+    borderColor: BRONZE_COLORS.borderLight,
+    borderRadius: 10,
+    marginTop: 6,
+    backgroundColor: BRONZE_COLORS.surfaceWhite,
+    overflow: 'hidden',
+  },
+  dropdownItem: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: BRONZE_COLORS.borderLight,
+  },
+  dropdownItemTitle: { fontSize: 14, fontWeight: '600', color: BRONZE_COLORS.textDark },
+  dropdownItemSub: { fontSize: 12, color: BRONZE_COLORS.textMuted },
+  dropdownEmpty: { padding: 12, fontSize: 13, color: BRONZE_COLORS.textMuted },
+
+  lookupRow: { flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 12 },
+  duplicateBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: '#FEE2E2',
+    borderColor: BRONZE_COLORS.danger,
+    borderWidth: 1,
+    borderRadius: 10,
+    padding: 12,
+    marginBottom: 14,
+  },
+  duplicateBannerText: { flex: 1, color: BRONZE_COLORS.danger, fontSize: 13, fontWeight: '700' },
+
+  updateBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: BRONZE_COLORS.badgeBg,
+    borderColor: BRONZE_COLORS.bronzeBright,
+    borderWidth: 1,
+    borderRadius: 10,
+    padding: 12,
+    marginBottom: 14,
+  },
+  updateBannerText: { flex: 1, color: BRONZE_COLORS.badgeText, fontSize: 13, fontWeight: '600' },
 
   row2: { flexDirection: 'row', gap: 16 },
   row2Item: { flex: 1 },
@@ -394,8 +1008,9 @@ const styles = StyleSheet.create({
   },
   fieldInputError: { borderColor: BRONZE_COLORS.danger },
   fieldErrorText: { color: BRONZE_COLORS.danger, fontSize: 12, marginTop: 4 },
+  hintText: { fontSize: 12, color: BRONZE_COLORS.textMuted },
 
-  addStudentButton: {
+  addRowButton: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
@@ -405,9 +1020,9 @@ const styles = StyleSheet.create({
     borderStyle: 'dashed',
     borderRadius: 10,
     paddingVertical: 14,
-    marginBottom: 28,
+    marginBottom: 24,
   },
-  addStudentButtonText: { color: BRONZE_COLORS.bronzeBright, fontWeight: '700', fontSize: 15 },
+  addRowButtonText: { color: BRONZE_COLORS.bronzeBright, fontWeight: '700', fontSize: 15 },
 
   primaryButton: {
     backgroundColor: BRONZE_COLORS.bronzeBright,
@@ -418,7 +1033,6 @@ const styles = StyleSheet.create({
   primaryButtonDisabled: { opacity: 0.6 },
   primaryButtonText: { color: BRONZE_COLORS.surfaceWhite, fontWeight: '700', fontSize: 16 },
 
-  /* Success state */
   successBanner: {
     backgroundColor: BRONZE_COLORS.surfaceWhite,
     borderRadius: 14,

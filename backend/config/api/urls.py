@@ -12,7 +12,8 @@ urlpatterns = [
     path('token/refresh/', TokenRefreshView.as_view()),
 
     path("create_class/", CreateClassView.as_view(), name="create_class"),
-    path("create_class_accounts/", CreateClassAccounts.as_view(), name="create_class_accounts"),
+
+    path("create_class_accounts/", CreateClassAccountsView.as_view(), name="create_class_accounts"),
     path("select_classes/", FilterClasses.as_view(), name="filter_class"),
     path("current_user/", CurrentUser.as_view(), name="current_user"),
     path("announcements/", AnnouncementListView.as_view(), name="announcements"),
@@ -43,5 +44,8 @@ urlpatterns = [
 
     path('admin/users/lookup/', UserLookupView.as_view(), name="admin_user_lookup"),
     path('admin/users/upsert/', UpsertUserView.as_view(), name="admin_upsert_user"),
+
+    ##Mysteries of Life
+    path("old_create_class_accounts/", CreateClassAccounts.as_view(), name="old_create_class_accounts"), ## For some reason deleting this breaks stuff. .  .
 
 ]

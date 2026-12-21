@@ -9,27 +9,27 @@ from rest_framework import generics
 from rest_framework.views import APIView
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.generics import ListAPIView
+from django.db import transaction
+from rest_framework.permissions import BasePermission
+
+
 
 User = get_user_model()
 
 ROLE_NAME_TO_INT = {"Teacher": 0, "Admin": 1, "Student": 2, "Parent": 3}
 
-# POST /admin/users/create/
+class IsAdminRole(BasePermission):
+    """Allows authenticated admins (role == 1)."""
 
-# Body for role="Teacher" or role="Admin":
-#     { role, first_name, last_name, username, email, password }
-#     (mirrors SignupScreen's fields — full account, real credentials)
+    def has_permission(self, request, view):
+        user = request.user
+        return bool(
+            user
+            and user.is_authenticated
+            and (getattr(user, "role", None) == 1 or user.is_superuser)
+        )
 
-# Body for role="Student":
-#     { role, first_name, last_name, class_id? }
-#     (class_id is optional — matches "not assigned by default")
-#     Username is auto-generated (first+last, deduplicated with a numeric
-#     suffix on collision) and the password defaults to "studentpass",
-#     matching the pattern in CreateClassAccounts — but unlike that view,
-#     a collision here creates a NEW distinct account rather than silently
-#     reusing an existing one, since this endpoint is for adding a brand
-#     new user, not enrolling an existing student in another class.
-
+## Exposed to Non-Admins ##
 class AllUsersView(ListAPIView):
     permission_classes = [IsAuthenticated]
     serializer_class = AdminUserSerializer
@@ -44,7 +44,7 @@ class AdminUserDetailView(APIView):
                                   every class's teachers/students list so no
                                   class is left pointing at a dead user id.
     """
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAdminRole]
  
     def patch(self, request, id):
         user = get_object_or_404(User, id=id)
@@ -79,17 +79,18 @@ class AdminUserDetailView(APIView):
         return Response(status=http_status.HTTP_204_NO_CONTENT)
 
 # Return all Classes
+## Exposed to Non-Admins ##
 class ClassesList(APIView):
-    def get(self, request):
-        permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated]
 
+    def get(self, request):
         classes = Class.objects
         serializer  = ClassSerializer(classes, many=True)
         return Response(serializer.data)
 
 # Return a specific teacher's details
 class TeacherDetailView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAdminRole]
 
     def get(self, request, id):
         teacher = User.objects.get(id=id)
@@ -102,14 +103,14 @@ class TeacherDetailView(APIView):
         })
 
 class TeachersListView(ListAPIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAdminRole]
     serializer_class = TeacherListSerializer
 
     def get_queryset(self):
         return User.objects.filter(role=0)  
 
 class UpdateClassView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAdminRole]
  
     def patch(self, request, id):
         classroom = get_object_or_404(Class, class_id=id)
@@ -129,7 +130,7 @@ class UpdateClassView(APIView):
  
 class AvailableStudentsView(APIView):
 
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAdminRole]
  
     def get(self, request, class_id):
         classroom = get_object_or_404(Class, class_id=class_id)
@@ -143,7 +144,7 @@ class AvailableStudentsView(APIView):
  
 class AddStudentsToClassView(APIView):
 
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAdminRole]
  
     def post(self, request):
         class_id = request.data.get('class_id')
@@ -179,7 +180,7 @@ class AddStudentsToClassView(APIView):
 #
 class RemoveStudentFromClassView(APIView):
 
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAdminRole]
  
     def post(self, request):
         class_id = request.data.get('class_id')
@@ -205,21 +206,6 @@ class RemoveStudentFromClassView(APIView):
         classroom.save()
  
         return Response({"students": classroom.students}, status=http_status.HTTP_200_OK)
-
-from django.db import transaction
-from rest_framework.permissions import BasePermission
-
-
-class IsAdminRole(BasePermission):
-    """Allows authenticated admins (role == 1)."""
-
-    def has_permission(self, request, view):
-        user = request.user
-        return bool(
-            user
-            and user.is_authenticated
-            and (getattr(user, "role", None) == 1 or user.is_superuser)
-        )
 
 
 def _normalize_id_list(raw_ids):
@@ -437,14 +423,14 @@ def _upsert_user_from_data(data, *, is_update_endpoint=False):
             status=http_status.HTTP_200_OK if (is_update_endpoint or not created) else http_status.HTTP_201_CREATED,
         )
 
-
+## Exposed to Non-Admins ##
 class UserLookupView(APIView):
     """
     GET /admin/users/lookup/?first_name=...&last_name=...&role=...
     Matches existing users case-insensitively on (first_name, last_name, role).
     """
 
-    permission_classes = [IsAdminRole]
+    permission_classes = [IsAuthenticated]
 
     def get(self, request):
         first_name = (request.query_params.get("first_name") or "").strip()
@@ -490,11 +476,11 @@ class UserLookupView(APIView):
             status=http_status.HTTP_200_OK,
         )
 
-
+## Exposed to Non-Admins ##
 class CreateUserView(APIView):
     """POST /admin/users/create/ — creates or updates (upserts) a user."""
 
-    permission_classes = [IsAdminRole]
+    permission_classes = [IsAuthenticated]
 
     def post(self, request):
         return _upsert_user_from_data(request.data, is_update_endpoint=False)

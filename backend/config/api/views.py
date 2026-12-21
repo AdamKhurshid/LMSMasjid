@@ -14,7 +14,8 @@ from rest_framework.exceptions import ValidationError
 from django.http import HttpResponse
 from django.utils.dateparse import parse_date
 from .reportDocx import DOCX_CONTENT_TYPE, build_trimester_report, build_custom_range_report
-
+from django.db import transaction
+from rest_framework import status as http_status
 User = get_user_model()
 
 LOG_TYPE_MAP = {
@@ -262,7 +263,6 @@ class GetLogsView(generics.GenericAPIView):
 
         return Response(result, status=status.HTTP_200_OK)
 
-
 class CreateClassAccounts(APIView):
      def post(self, request): 
         first_names = self.request.data.get("first_names") 
@@ -296,7 +296,122 @@ class CreateClassAccounts(APIView):
         classroom.save()
 
         return Response(results, status=status.HTTP_201_CREATED)
-        
+
+
+def _normalize_id_list(raw_ids):
+    if not isinstance(raw_ids, list):
+        return []
+    result = []
+    for val in raw_ids:
+        try:
+            uid = int(val)
+        except (TypeError, ValueError):
+            continue
+        if uid not in result:
+            result.append(uid)
+    return result
+
+
+class CreateClassAccountsView(APIView):
+    """
+    POST /create_class_accounts/
+    Creates a new Class (rejecting duplicate class_name case-insensitively),
+    attaches existing/new teachers, and enrolls existing + newly created students.
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        class_name = (request.data.get("class_name") or "").strip()
+        program = (request.data.get("program") or "").strip()
+        schedule = (request.data.get("schedule") or "").strip()
+        room = (request.data.get("room") or "").strip()
+
+        if not all([class_name, program, schedule, room]):
+            return Response(
+                {"error": "class_name, program, schedule, and room are required."},
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+
+        # Reject duplicate class names (case-insensitive)
+        if Class.objects.filter(class_name__iexact=class_name).exists():
+            return Response(
+                {"error": "A class with this name already exists."},
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+
+        raw_teacher_ids = _normalize_id_list(request.data.get("teacher_ids", []))
+        raw_existing_student_ids = _normalize_id_list(
+            request.data.get("existing_student_ids", [])
+        )
+        first_names = request.data.get("first_names") or []
+        last_names = request.data.get("last_names") or []
+
+        if len(first_names) != len(last_names):
+            return Response(
+                {"error": "first_names and last_names must have the same length."},
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+
+        valid_teacher_ids = list(
+            User.objects.filter(id__in=raw_teacher_ids, role=0).values_list("id", flat=True)
+        )
+        ordered_teacher_ids = [tid for tid in raw_teacher_ids if tid in set(valid_teacher_ids)]
+
+        valid_student_ids = list(
+            User.objects.filter(id__in=raw_existing_student_ids, role=2).values_list(
+                "id", flat=True
+            )
+        )
+        student_ids = [sid for sid in raw_existing_student_ids if sid in set(valid_student_ids)]
+
+        created_students = []
+
+        with transaction.atomic():
+            for raw_first, raw_last in zip(first_names, last_names):
+                first = (raw_first or "").strip()
+                last = (raw_last or "").strip()
+                if not first or not last:
+                    continue
+
+                username_base = f"{first}{last}"
+                username = username_base
+                suffix = 1
+                while User.objects.filter(username=username).exists():
+                    suffix += 1
+                    username = f"{username_base}{suffix}"
+
+                student = User.objects.create_user(
+                    username=username,
+                    first_name=first,
+                    last_name=last,
+                    password="studentpass",
+                    role=2,
+                )
+                if student.id not in student_ids:
+                    student_ids.append(student.id)
+                created_students.append({"student_id": student.id, "username": username})
+
+            classroom = Class.objects.create(
+                class_name=class_name,
+                program=program,
+                schedule=schedule,
+                room=room,
+                teachers=ordered_teacher_ids,
+                students=student_ids,
+                status=True,
+            )
+
+        return Response(
+            {
+                "class_id": classroom.class_id,
+                "teachers": classroom.teachers,
+                "students": classroom.students,
+                "created": created_students,
+            },
+            status=http_status.HTTP_201_CREATED,
+        )
+
 quran_surahs = {
     1: "Al-Fatiha",
     2: "Al-Baqara",
