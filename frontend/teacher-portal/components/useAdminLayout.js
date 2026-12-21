@@ -31,6 +31,7 @@ import { useAuth } from '../context/AuthContext';
 
 export const WIDE_BREAKPOINT = 900;
 export const DRAWER_WIDTH = 290;
+const BASE_URL = process.env.EXPO_PUBLIC_BASE_URL;
 
 export default function useAdminLayout() {
   const { width } = useWindowDimensions();
@@ -54,7 +55,7 @@ export default function useAdminLayout() {
       try {
         const token = await AsyncStorage.getItem('authToken');
         const response = await axios.get(
-          'https://lmsmasjid-backend.onrender.com/api/current_user/',
+          `${BASE_URL}/current_user/`,
           { headers: { Authorization: `Bearer ${token}` } },
         );
         setAdmin(response.data);

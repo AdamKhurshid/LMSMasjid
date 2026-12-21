@@ -53,59 +53,60 @@ function AppLoadError({ message, onRetry }) {
   );
 }
 
-/* ---------------- APP STACK ---------------- */
+/* ---------------- UNIFIED APP STACK ---------------- */
 function AppStack({ user, userError, onRetryUser }) {
-
   console.log('Rendering AppStack with user:', user);
 
   if (userError) {
     return <AppLoadError message={userError} onRetry={onRetryUser} />;
   }
-  
-  switch (user.role_id) {
-    case 0: // Teacher
-      return (
-        <Stack.Navigator screenOptions={{ headerShown: false }}>
-          <Stack.Screen name="Dashboard" component={DashboardScreen} />
-          <Stack.Screen name="StudentView" component={StudentView} />
-          <Stack.Screen name="StudentRoster" component={StudentViewScreen} />
-          <Stack.Screen name="CreateClassAccounts" component={CreateClassAccountsScreen} />
-        </Stack.Navigator>
-      );
-    case 1: // Admin
-      return (
-        <Stack.Navigator screenOptions={{ headerShown: false }}>
-          <Stack.Screen name="AdminDashboard" component={AdminDashboardScreen} />
-          <Stack.Screen name="ManageCourses" component={ManageCourses} />
-          <Stack.Screen name="CourseView" component={CourseView} />
-          <Stack.Screen name="EditClass" component={EditClass} />
-          <Stack.Screen name="CreateClassAccounts" component={CreateClassAccountsScreen} />
-          <Stack.Screen name="AdminStudentRoster" component={AdminStudentRoster} />
-          <Stack.Screen name="ManageUsers" component={ManageUsers} />
-          <Stack.Screen name="AddUser" component={AddUser} />
-        </Stack.Navigator>
-      );
-    default:
-      return (
-        <AppLoadError
-          message={`No screen configured for role "${user.role_id}".`}
-          onRetry={onRetryUser}
-        />
-      );
+
+  let initialRouteName = null;
+  if (user.role_id === 0) {
+    initialRouteName = 'Dashboard';
+  } else if (user.role_id === 1) {
+    initialRouteName = 'AdminDashboard';
   }
+
+  if (!initialRouteName) {
+    return (
+      <AppLoadError
+        message={`No screen configured for role "${user.role_id}".`}
+        onRetry={onRetryUser}
+      />
+    );
+  }
+
+  return (
+    <Stack.Navigator
+      initialRouteName={initialRouteName}
+      screenOptions={{ headerShown: false }}
+    >
+      {/* Shared / Teacher Screens */}
+      <Stack.Screen name="Dashboard" component={DashboardScreen} />
+      <Stack.Screen name="StudentView" component={StudentView} />
+      <Stack.Screen name="StudentRoster" component={StudentViewScreen} />
+      <Stack.Screen name="CreateClassAccounts" component={CreateClassAccountsScreen} />
+
+      {/* Admin Screens */}
+      <Stack.Screen name="AdminDashboard" component={AdminDashboardScreen} />
+      <Stack.Screen name="ManageCourses" component={ManageCourses} />
+      <Stack.Screen name="CourseView" component={CourseView} />
+      <Stack.Screen name="EditClass" component={EditClass} />
+      <Stack.Screen name="AdminStudentRoster" component={AdminStudentRoster} />
+      <Stack.Screen name="ManageUsers" component={ManageUsers} />
+      <Stack.Screen name="AddUser" component={AddUser} />
+    </Stack.Navigator>
+  );
 }
 
 /* ---------------- ROOT APP ---------------- */
 export default function App() {
-
   const [loading, setLoading] = useState(true);
   const [authenticated, setAuthenticated] = useState(false);
   const [user, setUser] = useState(null);
   const [userError, setUserError] = useState(null);
 
-  // Registered once: if api.js ever fails to refresh the access token
-  // (refresh token itself expired/invalid), this fires from ANY screen,
-  // not just this file, and kicks the user back to AuthStack.
   useEffect(() => {
     setOnAuthFailure(() => {
       setAuthenticated(false);
@@ -113,9 +114,6 @@ export default function App() {
     });
   }, []);
 
-  // Only the very first checkAuth() call (app cold start) should honor the
-  // "Remember me" flag. Later calls happen because *this session* just
-  // logged in/out, so they must not be gated by a stale flag value.
   const hasCheckedRememberOnBoot = useRef(false);
 
   const checkAuth = useCallback(async () => {
@@ -129,8 +127,6 @@ export default function App() {
 
         const remembered = await AsyncStorage.getItem('rememberMe');
         if (remembered !== 'true') {
-          // Not remembered — don't resurrect a session left over from a
-          // previous run; require a fresh login.
           await AsyncStorage.multiRemove(['authToken', 'refreshToken']);
         }
       }
@@ -140,28 +136,24 @@ export default function App() {
       const isAuthed = !!token;
       setAuthenticated(isAuthed);
 
-
       if (isAuthed) {
         try {
-          // Goes through api.js now: auth header is attached automatically,
-          // and if the access token is expired this transparently refreshes
-          // and retries before ever reaching this catch block.
           const response = await api.get('/current_user/');
           console.log('Fetched current user:', response.data);
           setUser(response.data);
         } catch (userErr) {
-
-          console.error('Failed to fetch current user:', userErr?.response?.status, userErr?.response?.data);
+          console.error(
+            'Failed to fetch current user:',
+            userErr?.response?.status,
+            userErr?.response?.data
+          );
 
           if (userErr?.response?.status === 401) {
-            // Refresh already happened inside api.js and still failed —
-            // this is a genuine logged-out state, not a transient expiry.
             await AsyncStorage.multiRemove(['authToken', 'refreshToken']);
             setAuthenticated(false);
             setUser(null);
             setUserError(null);
           } else {
-
             setUser(null);
             setUserError(
               userErr?.response?.data?.error ||
@@ -175,7 +167,6 @@ export default function App() {
         setUser(null);
       }
     } catch (err) {
-
       console.error('Auth check failed:', err);
       setAuthenticated(false);
       setUser(null);
@@ -186,30 +177,28 @@ export default function App() {
 
   useEffect(() => {
     checkAuth();
-
-  }, [authenticated]);
-
-  if (loading) return <LoadingScreen label="Fetching login…" />;
-
+  }, [authenticated, checkAuth]);
 
   return (
     <AuthContext.Provider value={{ authenticated, setAuthenticated, user, setUser, loading }}>
       <SafeAreaProvider>
         <NavigationContainer>
           <StatusBar style="light" />
-            {authenticated ? ( user === null ? (
-            <LoadingScreen label="Signing you in..." />
+          {loading ? (
+            <LoadingScreen label="Fetching login…" />
+          ) : authenticated ? (
+            user === null ? (
+              <LoadingScreen label="Signing you in..." />
+            ) : (
+              <AppStack
+                user={user}
+                userError={userError}
+                onRetryUser={checkAuth}
+              />
+            )
           ) : (
-            <AppStack
-              user={user}
-              userError={userError}
-              onRetryUser={checkAuth}
-            />
-          )
-        ) : (
-          <AuthStack />
-        )}
-
+            <AuthStack />
+          )}
         </NavigationContainer>
       </SafeAreaProvider>
     </AuthContext.Provider>

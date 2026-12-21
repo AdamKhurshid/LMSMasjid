@@ -4,11 +4,10 @@ from django.contrib.auth.models import AbstractUser
 
 class User(AbstractUser):
     id = models.BigAutoField(primary_key=True)
-    role = models.IntegerField(null = True, blank = True) #Options:  0 - Teacher, 1 - Admin, 2 - Student
+    role = models.IntegerField(null = True, blank = True) #Options:  0 - Teacher, 1 - Admin, 2 - Student, 3 - Parent
     phone_number = models.CharField(max_length=15, blank=True, null=True)
     parents = models.JSONField(list, blank=True, null=True) #List of user IDs (of parents)
     children = models.JSONField(list, blank=True, null=True) #List of user IDs (of children)
-    email = models.EmailField(blank=True, null=True)
     email_daily_report = models.BooleanField(default=False)
     email_trimester_report = models.BooleanField(default=False)
     email_report_card = models.BooleanField(default=False)

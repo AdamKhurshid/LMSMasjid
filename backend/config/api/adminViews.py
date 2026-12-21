@@ -176,7 +176,6 @@ class TeacherDetailView(APIView):
 
     def get(self, request, id):
         teacher = User.objects.get(id=id)
-        print(teacher)
         return Response({
             "first_name": teacher.first_name,
             "last_name": teacher.last_name,
