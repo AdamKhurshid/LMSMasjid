@@ -1,21 +1,17 @@
 // screens/AddUser.js
 // -----------------------------------------------------------------------------
-// Al-Hidaya — Admin: Add User
+// Al-Hidaya — Admin: Add / Update User
 //
-// Opened from ManageUsers' "+ Add User" button. Role is picked first (chips,
-// required) and reshapes the form:
-//   - Teacher / Admin → same fields as SignupScreen (first/last name,
-//     username, email, password + strength meter) — a full account.
-//   - Student → first/last name only, plus an optional "assign to a class"
-//     picker. Username is auto-generated and password defaults to
-//     "studentpass" server-side — matches CreateClassAccounts' pattern.
+// Roles:
+//   - Teacher / Admin → first/last name, username, email, password + strength
+//   - Parent → first/last name, username, email, password + strength,
+//     multi-select children (0 or more), and 3 report email checkboxes
+//   - Student → first/last name, optional class assignment (auto credentials)
 //
-// POST /admin/users/create/ (see backend/manage_users_views.py)
-//
-// Layout/chrome mirrors the other admin screens via useAdminLayout.
+// Duplicate matching is keyed on (first_name, last_name, role) case-insensitively.
 // -----------------------------------------------------------------------------
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   View,
   Text,
@@ -43,12 +39,28 @@ import { notify } from '../components/crossPlatformAlerts';
 const ROLES = [
   { key: 'Teacher', label: 'Teacher', icon: 'school-outline' },
   { key: 'Admin', label: 'Admin', icon: 'shield-checkmark-outline' },
+  { key: 'Parent', label: 'Parent', icon: 'people-outline' },
   { key: 'Student', label: 'Student', icon: 'book-outline' },
 ];
 
+function isStudentUser(user) {
+  return user?.role === 2 || user?.role === 'Student';
+}
+
 export default function AddUser({ navigation }) {
   const layout = useAdminLayout();
-  const { isWide, sidebarVisible, setSidebarVisible, menuOpen, setMenuOpen, translateX, backdrop, admin, courses, handleSignOut } = layout;
+  const {
+    isWide,
+    sidebarVisible,
+    setSidebarVisible,
+    menuOpen,
+    setMenuOpen,
+    translateX,
+    backdrop,
+    admin,
+    courses,
+    handleSignOut,
+  } = layout;
 
   const [role, setRole] = useState(null);
 
@@ -58,17 +70,39 @@ export default function AddUser({ navigation }) {
   const [errors, setErrors] = useState({});
   const [submitting, setSubmitting] = useState(false);
 
-  // Teacher / Admin only
+  // Teacher / Admin / Parent
   const [username, setUsername] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [confirm, setConfirm] = useState('');
 
-  // Student only — class assignment
+  // Parent-specific
+  const [selectedChildren, setSelectedChildren] = useState([]); // [{ id, first_name, last_name, ... }]
+  const [emailDailyReports, setEmailDailyReports] = useState(false);
+  const [emailTrimesterReports, setEmailTrimesterReports] = useState(false);
+  const [emailReportCards, setEmailReportCards] = useState(false);
+
+  // Children picker modal
+  const [childrenPickerVisible, setChildrenPickerVisible] = useState(false);
+  const [allStudents, setAllStudents] = useState([]);
+  const [studentsLoading, setStudentsLoading] = useState(false);
+  const [studentSearch, setStudentSearch] = useState('');
+
+  // Student-only class assignment
   const [classPickerVisible, setClassPickerVisible] = useState(false);
-  const [selectedClass, setSelectedClass] = useState(null); // { id, title }
+  const [selectedClass, setSelectedClass] = useState(null);
   const [allCourses, setAllCourses] = useState([]);
   const [coursesLoading, setCoursesLoading] = useState(false);
+
+  // Existing user match state for (first_name, last_name, role)
+  const [existingUser, setExistingUser] = useState(null);
+  const [checkingDuplicate, setCheckingDuplicate] = useState(false);
+  const checkSeqRef = useRef(0);
+
+  const trimmedFirst = firstName.trim();
+  const trimmedLast = lastName.trim();
+  const fullName = `${trimmedFirst} ${trimmedLast}`.trim();
+  const isUpdating = Boolean(existingUser);
 
   const fetchCourses = useCallback(async () => {
     setCoursesLoading(true);
@@ -82,44 +116,134 @@ export default function AddUser({ navigation }) {
     }
   }, []);
 
+  const fetchStudents = useCallback(async () => {
+    setStudentsLoading(true);
+    try {
+      const response = await api.get('/admin/users/');
+      const list = Array.isArray(response.data) ? response.data : response.data?.users ?? [];
+      setAllStudents(list.filter(isStudentUser));
+    } catch (err) {
+      console.error(err);
+    } finally {
+      setStudentsLoading(false);
+    }
+  }, []);
+
   function openClassPicker() {
     setClassPickerVisible(true);
     if (allCourses.length === 0) fetchCourses();
   }
 
+  function openChildrenPicker() {
+    setChildrenPickerVisible(true);
+    if (allStudents.length === 0) fetchStudents();
+  }
+
+  function toggleChild(student) {
+    setSelectedChildren((prev) => {
+      const exists = prev.some((s) => s.id === student.id);
+      if (exists) return prev.filter((s) => s.id !== student.id);
+      return [...prev, student];
+    });
+  }
+
+  const filteredStudents = useMemo(() => {
+    const studentsOnly = allStudents.filter(isStudentUser);
+    const q = studentSearch.trim().toLowerCase();
+    if (!q) return studentsOnly;
+    return studentsOnly.filter((s) => {
+      const name = `${s.first_name ?? ''} ${s.last_name ?? ''} ${s.username ?? ''}`.toLowerCase();
+      return name.includes(q);
+    });
+  }, [allStudents, studentSearch]);
+
+  // Debounced duplicate check on (first_name, last_name, role)
+  useEffect(() => {
+    if (!role || !trimmedFirst || !trimmedLast) {
+      setExistingUser(null);
+      setCheckingDuplicate(false);
+      return;
+    }
+
+    const seq = ++checkSeqRef.current;
+    setCheckingDuplicate(true);
+
+    const timer = setTimeout(async () => {
+      try {
+        const res = await api.get('/admin/users/lookup/', {
+          params: {
+            first_name: trimmedFirst,
+            last_name: trimmedLast,
+            role,
+          },
+        });
+        if (checkSeqRef.current !== seq) return;
+        const match = res.data?.exists ? res.data.user ?? { id: res.data.id } : null;
+        setExistingUser(match);
+      } catch (err) {
+        if (checkSeqRef.current !== seq) return;
+        console.error('Duplicate lookup failed:', err);
+        setExistingUser(null);
+      } finally {
+        if (checkSeqRef.current === seq) setCheckingDuplicate(false);
+      }
+    }, 350);
+
+    return () => clearTimeout(timer);
+  }, [role, trimmedFirst, trimmedLast]);
+
   function selectRole(newRole) {
     setRole(newRole);
     setErrors({});
-    // Reset the fields that don't apply to the newly-selected role so stale
-    // input can't leak into a submission it doesn't belong to.
+    setExistingUser(null);
+
     if (newRole === 'Student') {
       setUsername('');
       setEmail('');
       setPassword('');
       setConfirm('');
+      setSelectedChildren([]);
+      setEmailDailyReports(false);
+      setEmailTrimesterReports(false);
+      setEmailReportCards(false);
     } else {
       setSelectedClass(null);
+      if (newRole !== 'Parent') {
+        setSelectedChildren([]);
+        setEmailDailyReports(false);
+        setEmailTrimesterReports(false);
+        setEmailReportCards(false);
+      }
     }
   }
 
   function validate() {
     const next = {};
-    if (!firstName.trim()) next.firstName = 'First name is required.';
-    if (!lastName.trim()) next.lastName = 'Last name is required.';
+    if (!trimmedFirst) next.firstName = 'First name is required.';
+    if (!trimmedLast) next.lastName = 'Last name is required.';
 
-    if (role === 'Teacher' || role === 'Admin') {
+    if (role === 'Teacher' || role === 'Admin' || role === 'Parent') {
       if (!username.trim()) next.username = 'Username is required.';
       if (!email.trim()) {
         next.email = 'Email is required.';
       } else if (!isValidEmail(email.trim())) {
         next.email = 'Enter a valid email address.';
       }
-      const pwError = validatePassword(password);
-      if (pwError) next.password = pwError;
-      if (!confirm) {
-        next.confirm = 'Please confirm the password.';
-      } else if (confirm !== password) {
-        next.confirm = 'Passwords do not match.';
+
+      const requiresPassword = !isUpdating || Boolean(password);
+      if (!isUpdating && !password) {
+        next.password = 'Password is required.';
+      } else if (requiresPassword) {
+        const pwError = validatePassword(password);
+        if (pwError) next.password = pwError;
+      }
+
+      if (requiresPassword) {
+        if (!confirm) {
+          next.confirm = 'Please confirm the password.';
+        } else if (confirm !== password) {
+          next.confirm = 'Passwords do not match.';
+        }
       }
     }
 
@@ -128,7 +252,7 @@ export default function AddUser({ navigation }) {
 
   async function handleSubmit() {
     if (!role) {
-      notify('Select a role', 'Choose Teacher, Admin, or Student before continuing.');
+      notify('Select a role', 'Choose Teacher, Admin, Parent, or Student before continuing.');
       return;
     }
 
@@ -138,28 +262,67 @@ export default function AddUser({ navigation }) {
 
     setSubmitting(true);
     try {
-      const payload =
-        role === 'Student'
-          ? {
-              role,
-              first_name: firstName.trim(),
-              last_name: lastName.trim(),
-              class_id: selectedClass?.id ?? undefined,
-            }
-          : {
-              role,
-              first_name: firstName.trim(),
-              last_name: lastName.trim(),
-              username: username.trim(),
-              email: email.trim(),
-              password,
-            };
+      const basePayload = {
+        role,
+        first_name: trimmedFirst,
+        last_name: trimmedLast,
+      };
 
-      await api.post('/admin/users/create/', payload);
-      notify('User created', `${firstName.trim()} ${lastName.trim()} has been added.`, () => navigation.goBack());
+      let payload;
+      if (role === 'Student') {
+        payload = {
+          ...basePayload,
+          class_id: selectedClass?.id ?? null,
+        };
+      } else if (role === 'Parent') {
+        payload = {
+          ...basePayload,
+          username: username.trim(),
+          email: email.trim(),
+          ...(password ? { password } : {}),
+          children_ids: selectedChildren.map((c) => c.id),
+          email_daily_report: emailDailyReports,
+          email_trimester_report: emailTrimesterReports,
+          email_report_card: emailReportCards,
+        };
+      } else {
+        payload = {
+          ...basePayload,
+          username: username.trim(),
+          email: email.trim(),
+          ...(password ? { password } : {}),
+        };
+      }
+
+      if (isUpdating) {
+        await api.put('/admin/users/upsert/', payload);
+        notify(
+          'User updated',
+          `${fullName} (${role}) has been updated.`,
+          () => navigation.goBack()
+        );
+      } else {
+        await api.post('/admin/users/create/', payload);
+        notify(
+          'User created',
+          `${fullName} has been added.`,
+          () => navigation.goBack()
+        );
+      }
     } catch (err) {
       console.error(err?.response?.data || err);
-      const message = err?.response?.data?.error || err?.response?.data?.detail || 'Could not create this user.';
+      const fieldErrors = err?.response?.data?.errors;
+      if (fieldErrors) {
+        setErrors((prev) => ({
+          ...prev,
+          ...(fieldErrors.username ? { username: fieldErrors.username[0] } : {}),
+          ...(fieldErrors.email ? { email: fieldErrors.email[0] } : {}),
+        }));
+      }
+      const message =
+        err?.response?.data?.error ||
+        err?.response?.data?.detail ||
+        (isUpdating ? 'Could not update this user.' : 'Could not create this user.');
       notify('Something went wrong', message);
     } finally {
       setSubmitting(false);
@@ -170,6 +333,19 @@ export default function AddUser({ navigation }) {
     navigation.navigate('CourseView', { course });
     setMenuOpen(false);
   }
+
+  const submitLabel = !role
+    ? 'Create User'
+    : isUpdating
+      ? `Updating ${fullName || 'User'}`
+      : 'Create User';
+
+  const updateBannerText =
+    role === 'Student'
+      ? `${fullName} already exists! Updating what classes they are assigned to.`
+      : `${fullName} already exists! Updating their email, password, etc.`;
+
+  const showAccountFields = role === 'Teacher' || role === 'Admin' || role === 'Parent';
 
   return (
     <SafeAreaView style={styles.safe} edges={['top', 'bottom', 'left', 'right']}>
@@ -202,7 +378,13 @@ export default function AddUser({ navigation }) {
       <View style={styles.mainLayout}>
         {isWide && sidebarVisible && (
           <View style={styles.desktopNavWrapper}>
-            <AdminSidebar activeId="users" courses={courses} onNavigate={handleNavigateClass} onSignOut={handleSignOut} onClose={() => setSidebarVisible(false)} />
+            <AdminSidebar
+              activeId="users"
+              courses={courses}
+              onNavigate={handleNavigateClass}
+              onSignOut={handleSignOut}
+              onClose={() => setSidebarVisible(false)}
+            />
           </View>
         )}
 
@@ -212,7 +394,7 @@ export default function AddUser({ navigation }) {
               <Ionicons name="chevron-back" size={24} color={colors.text} />
             </Pressable>
             <View style={styles.sectionTitleIndicator} />
-            <Text style={styles.sectionTitleText}>Add User</Text>
+            <Text style={styles.sectionTitleText}>{isUpdating ? `Update ${fullName}` : 'Add User'}</Text>
           </View>
 
           <View style={styles.contentMaxWidth}>
@@ -223,7 +405,11 @@ export default function AddUser({ navigation }) {
                 {ROLES.map((r) => {
                   const selected = role === r.key;
                   return (
-                    <Pressable key={r.key} style={[styles.roleChip, selected && styles.roleChipSelected]} onPress={() => selectRole(r.key)}>
+                    <Pressable
+                      key={r.key}
+                      style={[styles.roleChip, selected && styles.roleChipSelected]}
+                      onPress={() => selectRole(r.key)}
+                    >
                       <Ionicons name={r.icon} size={18} color={selected ? colors.textOnPrimary : colors.primary} />
                       <Text style={[styles.roleChipText, selected && styles.roleChipTextSelected]}>{r.label}</Text>
                     </Pressable>
@@ -234,8 +420,36 @@ export default function AddUser({ navigation }) {
 
             {role && (
               <View style={styles.card}>
-                <Field label="First Name" value={firstName} onChangeText={setFirstName} placeholder="First name" error={errors.firstName} autoCapitalize="words" />
-                <Field label="Last Name" value={lastName} onChangeText={setLastName} placeholder="Last name" error={errors.lastName} autoCapitalize="words" />
+                <Field
+                  label="First Name"
+                  value={firstName}
+                  onChangeText={setFirstName}
+                  placeholder="First name"
+                  error={errors.firstName}
+                  autoCapitalize="words"
+                />
+                <Field
+                  label="Last Name"
+                  value={lastName}
+                  onChangeText={setLastName}
+                  placeholder="Last name"
+                  error={errors.lastName}
+                  autoCapitalize="words"
+                />
+
+                {checkingDuplicate && (
+                  <View style={styles.lookupRow}>
+                    <ActivityIndicator size="small" color={colors.primary} />
+                    <Text style={styles.hintText}>Checking if {fullName} already exists…</Text>
+                  </View>
+                )}
+
+                {isUpdating && (
+                  <View style={styles.updateBanner}>
+                    <Ionicons name="information-circle" size={20} color={colors.warning ?? '#B45309'} />
+                    <Text style={styles.updateBannerText}>{updateBannerText}</Text>
+                  </View>
+                )}
 
                 {role === 'Student' ? (
                   <View style={{ marginTop: spacing.xs }}>
@@ -258,13 +472,97 @@ export default function AddUser({ navigation }) {
                     </Text>
                   </View>
                 ) : (
-                  <>
-                    <Field label="Username" value={username} onChangeText={setUsername} placeholder="Username" error={errors.username} autoCapitalize="none" />
-                    <Field label="Email" value={email} onChangeText={setEmail} placeholder="you@al-hidaya.org" error={errors.email} keyboardType="email-address" autoCapitalize="none" />
-                    <Field label="Password" value={password} onChangeText={setPassword} placeholder="Create a strong password" error={errors.password} secureTextEntry autoCapitalize="none" />
-                    <PasswordStrength password={password} />
-                    <Field label="Confirm Password" value={confirm} onChangeText={setConfirm} placeholder="Re-enter password" error={errors.confirm} secureTextEntry autoCapitalize="none" />
-                  </>
+                  showAccountFields && (
+                    <>
+                      <Field
+                        label="Username"
+                        value={username}
+                        onChangeText={setUsername}
+                        placeholder="Username"
+                        error={errors.username}
+                        autoCapitalize="none"
+                      />
+                      <Field
+                        label="Email"
+                        value={email}
+                        onChangeText={setEmail}
+                        placeholder="you@al-hidaya.org"
+                        error={errors.email}
+                        keyboardType="email-address"
+                        autoCapitalize="none"
+                      />
+                      <Field
+                        label={isUpdating ? 'New Password (optional)' : 'Password'}
+                        value={password}
+                        onChangeText={setPassword}
+                        placeholder={isUpdating ? 'Leave blank to keep current password' : 'Create a strong password'}
+                        error={errors.password}
+                        secureTextEntry
+                        autoCapitalize="none"
+                      />
+                      {password ? <PasswordStrength password={password} /> : null}
+                      <Field
+                        label="Confirm Password"
+                        value={confirm}
+                        onChangeText={setConfirm}
+                        placeholder="Re-enter password"
+                        error={errors.confirm}
+                        secureTextEntry
+                        autoCapitalize="none"
+                      />
+
+                      {role === 'Parent' && (
+                        <View style={styles.parentSection}>
+                          <Text style={styles.fieldLabel}>Children (optional)</Text>
+                          <Pressable style={styles.classPickerBtn} onPress={openChildrenPicker}>
+                            <Ionicons name="people-outline" size={18} color={colors.primary} />
+                            <Text style={styles.classPickerBtnText}>
+                              {selectedChildren.length === 0
+                                ? 'No children selected'
+                                : `${selectedChildren.length} child${selectedChildren.length === 1 ? '' : 'ren'} selected`}
+                            </Text>
+                            <Ionicons name="chevron-forward" size={18} color={colors.textMuted} />
+                          </Pressable>
+
+                          {selectedChildren.length > 0 && (
+                            <View style={styles.chipsWrap}>
+                              {selectedChildren.map((child) => (
+                                <Pressable
+                                  key={child.id}
+                                  style={styles.selectedChip}
+                                  onPress={() => toggleChild(child)}
+                                >
+                                  <Text style={styles.selectedChipText}>
+                                    {child.first_name} {child.last_name}
+                                  </Text>
+                                  <Ionicons name="close" size={14} color={colors.primary} />
+                                </Pressable>
+                              ))}
+                            </View>
+                          )}
+
+                          <Text style={[styles.fieldLabel, { marginTop: spacing.lg }]}>
+                            Email Notifications
+                          </Text>
+                          <CheckboxRow
+                            label="Email for each daily report"
+                            checked={emailDailyReports}
+                            onToggle={() => setEmailDailyReports((v) => !v)}
+                          />
+                          <CheckboxRow
+                            label="Email for each trimester report"
+                            checked={emailTrimesterReports}
+                            onToggle={() => setEmailTrimesterReports((v) => !v)}
+                          />
+                          <CheckboxRow
+                            label="Email for each report card"
+                            checked={emailReportCards}
+                            onToggle={() => setEmailReportCards((v) => !v)}
+                          />
+                        </View>
+                      )}
+                    </>
+                  )
                 )}
               </View>
             )}
@@ -274,7 +572,11 @@ export default function AddUser({ navigation }) {
               onPress={handleSubmit}
               disabled={!role || submitting}
             >
-              {submitting ? <ActivityIndicator color={colors.textOnPrimary} /> : <Text style={styles.primaryButtonText}>Create User</Text>}
+              {submitting ? (
+                <ActivityIndicator color={colors.textOnPrimary} />
+              ) : (
+                <Text style={styles.primaryButtonText}>{submitLabel}</Text>
+              )}
             </Pressable>
           </View>
         </ScrollView>
@@ -286,13 +588,24 @@ export default function AddUser({ navigation }) {
             <Pressable style={StyleSheet.absoluteFill} onPress={() => setMenuOpen(false)} />
           </Animated.View>
           <Animated.View style={[styles.mobileDrawerContainer, { transform: [{ translateX }] }]}>
-            <AdminSidebar activeId="users" courses={courses} onNavigate={handleNavigateClass} onSignOut={handleSignOut} onClose={() => setMenuOpen(false)} />
+            <AdminSidebar
+              activeId="users"
+              courses={courses}
+              onNavigate={handleNavigateClass}
+              onSignOut={handleSignOut}
+              onClose={() => setMenuOpen(false)}
+            />
           </Animated.View>
         </View>
       )}
 
       {/* Class picker modal */}
-      <Modal visible={classPickerVisible} animationType="slide" transparent onRequestClose={() => setClassPickerVisible(false)}>
+      <Modal
+        visible={classPickerVisible}
+        animationType="slide"
+        transparent
+        onRequestClose={() => setClassPickerVisible(false)}
+      >
         <View style={styles.modalBackdrop}>
           <View style={styles.modalSheet}>
             <View style={styles.modalHeader}>
@@ -328,7 +641,81 @@ export default function AddUser({ navigation }) {
           </View>
         </View>
       </Modal>
+
+      {/* Parent children multi-select modal */}
+      <Modal
+        visible={childrenPickerVisible}
+        animationType="slide"
+        transparent
+        onRequestClose={() => setChildrenPickerVisible(false)}
+      >
+        <View style={styles.modalBackdrop}>
+          <View style={styles.modalSheet}>
+            <View style={styles.modalHeader}>
+              <Text style={styles.modalTitle}>Select Children</Text>
+              <Pressable onPress={() => setChildrenPickerVisible(false)} hitSlop={8}>
+                <Ionicons name="close" size={24} color={colors.text} />
+              </Pressable>
+            </View>
+
+            <TextInput
+              style={[styles.fieldInput, { marginBottom: spacing.md }]}
+              value={studentSearch}
+              onChangeText={setStudentSearch}
+              placeholder="Search students by name..."
+              placeholderTextColor={colors.placeholder}
+            />
+
+            {studentsLoading ? (
+              <ActivityIndicator color={colors.primary} style={{ marginVertical: spacing.lg }} />
+            ) : (
+              <FlatList
+                data={filteredStudents}
+                keyExtractor={(item) => String(item.id)}
+                style={{ maxHeight: 360 }}
+                renderItem={({ item }) => {
+                  const checked = selectedChildren.some((s) => s.id === item.id);
+                  return (
+                    <Pressable style={styles.pickerRow} onPress={() => toggleChild(item)}>
+                      <Ionicons
+                        name={checked ? 'checkbox' : 'square-outline'}
+                        size={20}
+                        color={checked ? colors.primary : colors.textMuted}
+                      />
+                      <Text style={styles.pickerRowText}>
+                        {item.first_name} {item.last_name}
+                      </Text>
+                    </Pressable>
+                  );
+                }}
+                ItemSeparatorComponent={() => <View style={styles.separator} />}
+                ListEmptyComponent={<Text style={styles.hintText}>No students found.</Text>}
+              />
+            )}
+
+            <Pressable
+              style={[styles.primaryButton, { marginTop: spacing.md }]}
+              onPress={() => setChildrenPickerVisible(false)}
+            >
+              <Text style={styles.primaryButtonText}>Done ({selectedChildren.length})</Text>
+            </Pressable>
+          </View>
+        </View>
+      </Modal>
     </SafeAreaView>
+  );
+}
+
+function CheckboxRow({ label, checked, onToggle }) {
+  return (
+    <Pressable style={styles.checkboxRow} onPress={onToggle}>
+      <Ionicons
+        name={checked ? 'checkbox' : 'square-outline'}
+        size={22}
+        color={checked ? colors.primary : colors.textMuted}
+      />
+      <Text style={styles.checkboxLabel}>{label}</Text>
+    </Pressable>
   );
 }
 
@@ -405,6 +792,20 @@ const styles = StyleSheet.create({
   roleChipText: { fontSize: fonts.sizes.body, fontWeight: '700', color: colors.primary },
   roleChipTextSelected: { color: colors.textOnPrimary },
 
+  lookupRow: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm, marginBottom: spacing.md },
+  updateBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    backgroundColor: '#FEF3C7',
+    borderColor: '#F59E0B',
+    borderWidth: 1,
+    borderRadius: radii.md,
+    padding: spacing.md,
+    marginBottom: spacing.md,
+  },
+  updateBannerText: { flex: 1, color: '#92400E', fontSize: fonts.sizes.body, fontWeight: '600' },
+
   fieldLabel: { fontSize: fonts.sizes.caption + 1, fontWeight: '600', color: colors.textMuted, marginBottom: spacing.xs + 2 },
   fieldInput: {
     borderWidth: 1,
@@ -432,6 +833,22 @@ const styles = StyleSheet.create({
   },
   classPickerBtnText: { flex: 1, fontSize: fonts.sizes.subtitle - 1, fontWeight: '600', color: colors.text },
   hintText: { fontSize: fonts.sizes.caption, color: colors.textMuted, marginTop: spacing.sm },
+
+  parentSection: { marginTop: spacing.xs },
+  chipsWrap: { flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs + 2, marginTop: spacing.sm },
+  selectedChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: colors.primaryLight,
+    paddingHorizontal: spacing.sm + 2,
+    paddingVertical: spacing.xs + 2,
+    borderRadius: radii.pill,
+  },
+  selectedChipText: { fontSize: fonts.sizes.caption + 1, fontWeight: '600', color: colors.primary },
+
+  checkboxRow: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm, paddingVertical: spacing.xs + 2 },
+  checkboxLabel: { fontSize: fonts.sizes.body, color: colors.text, fontWeight: '500' },
 
   primaryButton: {
     backgroundColor: colors.primary,

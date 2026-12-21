@@ -40,4 +40,8 @@ urlpatterns = [
     path('admin/users/', AllUsersView.as_view(), name="admin_all_users"),
     path('admin/users/create/', CreateUserView.as_view(), name="admin_create_user"),
     path('admin/users/<int:id>/', AdminUserDetailView.as_view(), name="admin_user_detail"),
+
+    path('admin/users/lookup/', UserLookupView.as_view(), name="admin_user_lookup"),
+    path('admin/users/upsert/', UpsertUserView.as_view(), name="admin_upsert_user"),
+
 ]
