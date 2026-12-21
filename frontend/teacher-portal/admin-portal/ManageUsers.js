@@ -2,8 +2,8 @@
 // -----------------------------------------------------------------------------
 // Al-Hidaya — Admin: Manage Users
 //
-// Lists every user (Teacher/Admin/Student) with role tabs + search. Each row
-// has Edit (opens an inline modal — first/last name, username, email; role
+// Lists every user (Teacher/Admin/Student/Parent) with role tabs + search. Each
+// row has Edit (opens an inline modal — first/last name, username, email; role
 // is locked after creation) and Delete (confirms first, then removes the
 // account and scrubs it from any class rosters/teacher lists).
 //
@@ -40,12 +40,13 @@ import { colors, spacing, radii, fonts } from '../constants/theme.js';
 import useAdminLayout, { DRAWER_WIDTH } from '../components/useAdminLayout';
 import { confirmDialog, notify } from '../components/crossPlatformAlerts';
 
-const ROLE_LABELS = { 0: 'Teacher', 1: 'Admin', 2: 'Student' };
+const ROLE_LABELS = { 0: 'Teacher', 1: 'Admin', 2: 'Student', 3: 'Parent' };
 const TABS = [
   { key: 'all', label: 'All' },
   { key: 0, label: 'Teachers' },
   { key: 1, label: 'Admins' },
   { key: 2, label: 'Students' },
+  { key: 3, label: 'Parents' },
 ];
 
 export default function ManageUsers({ navigation }) {
@@ -88,7 +89,7 @@ export default function ManageUsers({ navigation }) {
   }, [fetchUsers]);
 
   const counts = useMemo(() => {
-    const c = { all: users.length, 0: 0, 1: 0, 2: 0 };
+    const c = { all: users.length, 0: 0, 1: 0, 2: 0, 3: 0 };
     users.forEach((u) => {
       if (c[u.role] !== undefined) c[u.role] += 1;
     });
@@ -220,9 +221,15 @@ export default function ManageUsers({ navigation }) {
             <View style={styles.sectionTitleIndicator} />
             <Text style={styles.sectionTitleText}>Manage Users</Text>
             <View style={{ flex: 1 }} />
+
             <Pressable style={styles.addButton} onPress={() => navigation.navigate('AddUser')}>
               <Ionicons name="person-add-outline" size={16} color={colors.textOnPrimary} />
               <Text style={styles.addButtonText}>Add User</Text>
+            </Pressable>
+
+            <Pressable style={styles.addButton} onPress={() => navigation.navigate('BulkAddUsers')}>
+              <Ionicons name="duplicate-outline" size={16} color={colors.textOnPrimary} />
+              <Text style={styles.addButtonText}>Bulk Add Users</Text>
             </Pressable>
           </View>
 

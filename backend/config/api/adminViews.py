@@ -137,7 +137,7 @@ class UpdateClassView(APIView):
             return Response(ClassSerializer(updated).data)
 
         return Response(serializer.errors, status=http_status.HTTP_400_BAD_REQUEST)
-        
+
     def delete(self, request, id):
         classroom = get_object_or_404(Class, class_id=id)
 
@@ -732,5 +732,135 @@ class BulkImportClassesView(APIView):
                 "created_teachers": created_teachers,
                 "created_students": created_students,
             },
+            status=http_status.HTTP_201_CREATED,
+        )
+
+
+class BulkImportUsersView(APIView):
+    """
+    POST /admin/users/bulk-import/
+    Creates or updates Teacher (0), Admin (1), Student (2), and Parent (3)
+    users atomically, enforcing case-insensitive username/email collision
+    checks and synchronizing parent/child links.
+    """
+
+    permission_classes = [IsAdminRole]
+
+    def post(self, request):
+        users_data = request.data.get("users")
+        if not isinstance(users_data, list) or len(users_data) == 0:
+            return Response(
+                {"error": "users must be a non-empty list."},
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+
+        created = []
+        updated = []
+        parent_links = []
+
+        try:
+            with transaction.atomic():
+                for raw in users_data:
+                    role = raw.get("role")
+                    if role not in (0, 1, 2, 3):
+                        raise ValueError(f"Invalid role '{role}'.")
+
+                    first_name = (raw.get("first_name") or "").strip()
+                    last_name = (raw.get("last_name") or "").strip()
+                    username = (raw.get("username") or "").strip()
+                    email = (raw.get("email") or "").strip()
+                    password = raw.get("password") or ""
+                    existing_id = raw.get("existing_id")
+
+                    if not first_name or not last_name:
+                        raise ValueError("Every user requires first_name and last_name.")
+
+                    user = None
+                    if existing_id is not None:
+                        user = User.objects.filter(id=existing_id).first()
+                        if user is None:
+                            raise ValueError(f"Existing user id={existing_id} not found.")
+
+                    collision = _find_collision_error(
+                        username,
+                        email,
+                        exclude_user_id=user.id if user else None,
+                    )
+                    if collision:
+                        msg = next(iter(collision.values()))[0]
+                        raise ValueError(f"{first_name} {last_name}: {msg}")
+
+                    if user is not None:
+                        user.role = role
+                        user.first_name = first_name
+                        user.last_name = last_name
+                        if username:
+                            user.username = username
+                        if email:
+                            user.email = email
+                        if password:
+                            user.set_password(password)
+                        user.save()
+                        updated.append(user.id)
+                    else:
+                        if not username or not email or not password:
+                            raise ValueError(
+                                f"New user {first_name} {last_name} requires username, email, and password."
+                            )
+                        user = User.objects.create_user(
+                            username=username,
+                            email=email,
+                            password=password,
+                            first_name=first_name,
+                            last_name=last_name,
+                            role=role,
+                        )
+                        created.append(user.id)
+
+                    if role == 3:
+                        parent_links.append(
+                            (
+                                user,
+                                _normalize_id_list(raw.get("children_ids") or []),
+                                raw.get("children_names") or [],
+                            )
+                        )
+
+                for parent, child_ids, child_names in parent_links:
+                    resolved_ids = list(
+                        User.objects.filter(id__in=child_ids, role=2).values_list("id", flat=True)
+                    )
+                    for name in child_names:
+                        parts = str(name).strip().split()
+                        if len(parts) >= 2:
+                            student = (
+                                User.objects.filter(
+                                    first_name__iexact=parts[0],
+                                    last_name__iexact=" ".join(parts[1:]),
+                                    role=2,
+                                )
+                                .order_by("id")
+                                .first()
+                            )
+                            if student and student.id not in resolved_ids:
+                                resolved_ids.append(student.id)
+
+                    parent.children = resolved_ids
+                    parent.save(update_fields=["children"])
+
+                    for student in User.objects.filter(id__in=resolved_ids, role=2):
+                        parents_list = _normalize_id_list(student.parents or [])
+                        if parent.id not in parents_list:
+                            parents_list.append(parent.id)
+                            student.parents = parents_list
+                            student.save(update_fields=["parents"])
+        except ValueError as exc:
+            return Response(
+                {"error": str(exc)},
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+
+        return Response(
+            {"created": created, "updated": updated},
             status=http_status.HTTP_201_CREATED,
         )

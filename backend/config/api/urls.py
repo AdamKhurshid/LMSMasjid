@@ -45,6 +45,7 @@ urlpatterns = [
 
     path('admin/users/lookup/', UserLookupView.as_view(), name="admin_user_lookup"),
     path('admin/users/upsert/', UpsertUserView.as_view(), name="admin_upsert_user"),
+    path("admin/users/bulk-import/", BulkImportUsersView.as_view(), name="admin_bulk_import_users"),
     
     ##Mysteries of Life
     path("old_create_class_accounts/", CreateClassAccounts.as_view(), name="old_create_class_accounts"), ## For some reason deleting this breaks stuff. .  .
