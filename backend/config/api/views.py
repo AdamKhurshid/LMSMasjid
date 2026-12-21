@@ -587,6 +587,209 @@ class StudentClassStatsView(generics.GenericAPIView):
         stats = compute_student_stats(int(student_id), int(class_id))
         return Response(stats, status=status.HTTP_200_OK)
 
+def _parse_iso_datetime(value):
+    if value is None:
+        return None
+    if hasattr(value, "tzinfo"):
+        return value
+    if isinstance(value, str):
+        return parse_datetime(value)
+    return None
+
+
+def _serialize_availability(slot):
+    return {
+        "id": slot.id,
+        "user_id": slot.user_id,
+        "start_time": slot.start_time.isoformat(),
+        "end_time": slot.end_time.isoformat(),
+        "is_booked": slot.is_booked,
+    }
+
+
+def _has_overlap(user, start_time, end_time, exclude_id=None):
+    qs = Availability.objects.filter(
+        user=user,
+        start_time__lt=end_time,
+        end_time__gt=start_time,
+    )
+    if exclude_id is not None:
+        qs = qs.exclude(id=exclude_id)
+    return qs.exists()
+
+
+class ConferenceAvailabilityListCreateView(APIView):
+    """
+    GET  /api/conference/availability/          -> list availability slots
+         Optional query params:
+           ?user_id=<int>   (defaults to current user unless ?all=true for staff/admin)
+           ?all=true        (optional filter to browse slots across teachers/users)
+    POST /api/conference/availability/          -> create one or multiple slots
+         Payload (single): { "start_time": "...", "end_time": "..." }
+         Payload (batch):  { "slots": [ { "start_time": "...", "end_time": "..." }, ... ] }
+    """
+    #permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        user_id = request.query_params.get("user_id")
+        show_all = request.query_params.get("all", "").lower() == "true"
+
+        if user_id:
+            target_user = get_object_or_404(User, id=user_id)
+            qs = Availability.objects.filter(user=target_user)
+        elif show_all:
+            qs = Availability.objects.select_related("user").all()
+        else:
+            qs = Availability.objects.filter(user=request.user)
+
+        return Response(
+            [_serialize_availability(slot) for slot in qs],
+            status=status.HTTP_200_OK,
+        )
+
+    def post(self, request):
+        raw_slots = request.data.get("slots")
+        if raw_slots is None:
+            raw_slots = [request.data]
+
+        if not isinstance(raw_slots, list) or len(raw_slots) == 0:
+            return Response(
+                {"error": "Provide start_time and end_time, or a non-empty 'slots' list."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        parsed_slots = []
+        for idx, item in enumerate(raw_slots):
+            if not isinstance(item, dict):
+                return Response(
+                    {"error": f"Slot at index {idx} must be an object."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            start_dt = _parse_iso_datetime(item.get("start_time"))
+            end_dt = _parse_iso_datetime(item.get("end_time"))
+
+            if not start_dt or not end_dt:
+                return Response(
+                    {"error": f"Slot at index {idx} requires valid ISO 'start_time' and 'end_time'."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            if end_dt <= start_dt:
+                return Response(
+                    {"error": f"Slot at index {idx}: 'end_time' must be after 'start_time'."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            # Check overlap against existing DB slots and earlier slots in this batch
+            if _has_overlap(request.user, start_dt, end_dt):
+                return Response(
+                    {"error": f"Slot at index {idx} overlaps with an existing availability slot."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            for prev_start, prev_end in parsed_slots:
+                if prev_start < end_dt and prev_end > start_dt:
+                    return Response(
+                        {"error": f"Slot at index {idx} overlaps with another slot in the request."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+
+            parsed_slots.append((start_dt, end_dt))
+
+        created = [
+            Availability.objects.create(
+                user=request.user,
+                start_time=start_dt,
+                end_time=end_dt,
+                is_booked=False,
+            )
+            for start_dt, end_dt in parsed_slots
+        ]
+
+        payload = [_serialize_availability(slot) for slot in created]
+        return Response(
+            payload[0] if "slots" not in request.data else {"created": payload},
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class ConferenceAvailabilityDetailView(APIView):
+    """
+    PATCH  /api/conference/availability/<int:slot_id>/  -> update start_time / end_time
+    DELETE /api/conference/availability/<int:slot_id>/  -> remove an unbooked availability slot
+    """
+    #permission_classes = [IsAuthenticated]
+
+    def _get_owned_slot(self, request, slot_id):
+        slot = get_object_or_404(Availability, id=slot_id)
+        is_admin = getattr(request.user, "role", None) == 1 or request.user.is_staff
+        if slot.user_id != request.user.id and not is_admin:
+            return None, Response(
+                {"error": "You do not have permission to modify this availability slot."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        return slot, None
+
+    def patch(self, request, slot_id):
+        slot, err_response = self._get_owned_slot(request, slot_id)
+        if err_response:
+            return err_response
+
+        if slot.is_booked:
+            return Response(
+                {"error": "Cannot modify a slot that is already booked."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        new_start = (
+            _parse_iso_datetime(request.data["start_time"])
+            if "start_time" in request.data
+            else slot.start_time
+        )
+        new_end = (
+            _parse_iso_datetime(request.data["end_time"])
+            if "end_time" in request.data
+            else slot.end_time
+        )
+
+        if not new_start or not new_end:
+            return Response(
+                {"error": "Invalid 'start_time' or 'end_time' format."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if new_end <= new_start:
+            return Response(
+                {"error": "'end_time' must be after 'start_time'."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if _has_overlap(slot.user, new_start, new_end, exclude_id=slot.id):
+            return Response(
+                {"error": "Updated time range overlaps with another availability slot."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        slot.start_time = new_start
+        slot.end_time = new_end
+        slot.save(update_fields=["start_time", "end_time"])
+
+        return Response(_serialize_availability(slot), status=status.HTTP_200_OK)
+
+    def delete(self, request, slot_id):
+        slot, err_response = self._get_owned_slot(request, slot_id)
+        if err_response:
+            return err_response
+
+        if slot.is_booked:
+            return Response(
+                {"error": "Cannot delete a slot that is already booked."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        slot.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
 class ClassAverageStatsView(generics.GenericAPIView):
     """GET /stats/class/<int:class_id>/"""
@@ -642,7 +845,7 @@ class ClassAverageStatsView(generics.GenericAPIView):
             },
             status=status.HTTP_200_OK,
         )
-        
+
 quran_surahs = {
     1: "Al-Fatiha",
     2: "Al-Baqara",

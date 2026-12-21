@@ -12,6 +12,19 @@ class User(AbstractUser):
     email_trimester_report = models.BooleanField(default=False)
     email_report_card = models.BooleanField(default=False)
 
+
+class Availability(models.Model):
+    user = models.ForeignKey(User,on_delete=models.CASCADE,related_name='availabilities')
+    start_time = models.DateTimeField()
+    end_time = models.DateTimeField()
+    is_booked = models.BooleanField(default=False)
+
+    class Meta:
+        ordering = ['start_time']
+
+    def __str__(self):
+        return f"{self.user} ({self.start_time} - {self.end_time})"
+
 class Audit_Log(models.Model):
     audit_log_id = models.BigAutoField(primary_key=True)
     corresponding_user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="audit_log")

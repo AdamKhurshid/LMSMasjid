@@ -16,6 +16,9 @@ import LoadingScreen from './screens/LoadingScreen';
 import StudentView from './screens/StudentView';
 import StudentViewScreen from './screens/StudentRoster';
 import CreateClassAccountsScreen from './screens/CreateClassAccountsScreen.js';
+import TeacherConferenceAvailability from './screens/TeacherConferenceAvailability.js';
+
+
 import { AuthContext } from './context/AuthContext';
 import { colors, spacing, fonts, radii } from './constants/theme';
 
@@ -89,7 +92,8 @@ function AppStack({ user, userError, onRetryUser }) {
       <Stack.Screen name="StudentView" component={StudentView} />
       <Stack.Screen name="StudentRoster" component={StudentViewScreen} />
       <Stack.Screen name="CreateClassAccounts" component={CreateClassAccountsScreen} />
-
+      <Stack.Screen name="TeacherConferenceAvailability" component={TeacherConferenceAvailability} />
+      
       {/* Admin Screens */}
       <Stack.Screen name="AdminDashboard" component={AdminDashboardScreen} />
       <Stack.Screen name="ManageCourses" component={ManageCourses} />

@@ -91,6 +91,7 @@ export default function DashboardShell({
               color={BRONZE_COLORS.bronzeAccent}
             />
           </Pressable>
+      
 
           {isWide && (
             <>
@@ -153,7 +154,9 @@ export default function DashboardShell({
                   <Ionicons name={primaryAction.icon ?? 'add-circle-outline'} size={20} color="#FFFFFF" />
                   <Text style={styles.primaryActionText}>{primaryAction.label}</Text>
                 </Pressable>
+                
               )}
+
 
               <View style={styles.cardGrid}>
                 {courses.map((course) => (

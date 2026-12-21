@@ -30,6 +30,8 @@ urlpatterns = [
     
     path("stats/student/", StudentClassStatsView.as_view(), name="student_class_stats"),
     path("stats/class/<int:class_id>/", ClassAverageStatsView.as_view(), name="class_average_stats"),
+    path("conference/availability/",ConferenceAvailabilityListCreateView.as_view(),name="conference_availability_list_create"),
+    path("conference/availability/<int:slot_id>/",ConferenceAvailabilityDetailView.as_view(),name="conference_availability_detail"),
 
     # Admin Views
     path("admin/classes/", ClassesList.as_view(), name="admin_classes"),
