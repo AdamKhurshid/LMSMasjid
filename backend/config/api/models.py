@@ -7,14 +7,11 @@ class User(AbstractUser):
     role = models.IntegerField(null = True, blank = True) #Options:  0 - Teacher, 1 - Admin, 2 - Student
     phone_number = models.CharField(max_length=15, blank=True, null=True)
     parents = models.JSONField(list, blank=True, null=True) #List of user IDs (of parents)
-
-class Notification(models.Model):
-    notification_id = models.BigAutoField(primary_key=True)
-    corresponding_user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="notifications")
-    type = models.CharField(max_length=255)
-    message = models.CharField(max_length=1000)
-    is_read = models.BooleanField()
-    created_at = models.DateTimeField()
+    children = models.JSONField(list, blank=True, null=True) #List of user IDs (of children)
+    email = models.EmailField(blank=True, null=True)
+    email_daily_report = models.BooleanField(default=False)
+    email_trimester_report = models.BooleanField(default=False)
+    email_report_card = models.BooleanField(default=False)
 
 class Audit_Log(models.Model):
     audit_log_id = models.BigAutoField(primary_key=True)
@@ -37,13 +34,6 @@ class Class(models.Model):
     #start_time = models.TimeField()
     #end_time = models.TimeField()
 
-class Attendance_Log(models.Model):
-    attendance_log_id = models.BigAutoField(primary_key=True)
-    classroom = models.ForeignKey(Class, on_delete=models.CASCADE, related_name="student_attendances")
-    student = models.ForeignKey(User, on_delete=models.CASCADE, related_name="attendances")
-    present = models.BooleanField()
-    date = models.DateField()
-
 class Log(models.Model):
     log_id = models.BigAutoField(primary_key=True)
     student = models.ForeignKey(User, on_delete=models.CASCADE, related_name="reading_log")
@@ -63,13 +53,8 @@ class QuranRange(models.Model):
     surah = models.PositiveSmallIntegerField()
     ayah_init = models.PositiveSmallIntegerField()
     ayah_final = models.PositiveSmallIntegerField()
+    
 
-class Behavior_Log(models.Model):
-    student = models.ForeignKey(User, on_delete=models.CASCADE, related_name="behavior_log")
-    logged_by = models.ForeignKey(User, on_delete=models.CASCADE, related_name="student_behavior_log")
-    score = models.IntegerField()  #Out of 5
-    comments = models.CharField(max_length=1000, null= True, blank= True)
-    date = models.DateField()
 
 class Report_Card(models.Model):
     student = models.ForeignKey(User, on_delete=models.CASCADE, related_name="report_card")
@@ -81,9 +66,6 @@ class Report_Card(models.Model):
     attendance_score = models.IntegerField()  #Out of 5
     trimester = models.IntegerField() #Out of 3
     date = models.DateField()
-    comments = models.TextField(blank=True, default="")
-    start_date = models.DateField(null=True, blank=True)  # Trimester window used for the Progress section
-    end_date = models.DateField(null=True, blank=True)
 
 class Announcement(models.Model):
     announcement_id = models.BigAutoField(primary_key=True)

@@ -26,15 +26,6 @@ urlpatterns = [
     path("report-card/<int:id>/docx/", ReportCardDocxView.as_view(), name="report-card-docx"),
     path("report/custom/docx/", CustomRangeReportDocxView.as_view(), name="custom-range-report-docx"),
     
-    # Attendance
-    path("log_attendance/", LogAttendanceView.as_view(), name="log_attendance"),
-    path("get_attendance/", GetAttendanceView.as_view(), name="get_attendance"),
-
-    # Behavior
-    path("log_behavior/", LogBehaviorView.as_view(), name="log_behavior"),
-    path("get_behavior_log/", GetBehaviorLogView.as_view(), name="get_behavior_log"),
-    path("get_behavior_issues/", GetBehaviorIssuesView.as_view(), name="get_behavior_issues"),
-
     # Admin Views
     path("admin/classes/", ClassesList.as_view(), name="admin_classes"),
     path("admin/update_class/<int:id>/", UpdateClassView.as_view(), name="admin_update_class"),

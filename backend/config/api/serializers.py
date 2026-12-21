@@ -172,39 +172,6 @@ class LogAttendanceSerializer(serializers.Serializer):
         return attendance_log
 
 
-class AttendanceLogSerializer(serializers.ModelSerializer):
-    class Meta:
-        model = Attendance_Log
-        fields = "__all__"
-
-
-# ── Behavior ──────────────────────────────────────────────────────────────────
-
-class LogBehaviorSerializer(serializers.Serializer):
-    student_id = serializers.IntegerField()
-    score      = serializers.IntegerField(min_value=1, max_value=5)
-    comments   = serializers.CharField(required=False, allow_blank=True, default="")
-    date       = serializers.DateField(default=datetime.date.today)
-
-    def create(self, validated_data):
-        teacher = self.context["request"].user
-        student = User.objects.get(id=validated_data["student_id"])
-
-        behavior_log = Behavior_Log.objects.create(
-            student=student,
-            logged_by=teacher,
-            score=validated_data["score"],
-            comments=validated_data.get("comments", ""),
-            date=validated_data["date"],
-        )
-        return behavior_log
-
-
-class BehaviorLogSerializer(serializers.ModelSerializer):
-    class Meta:
-        model = Behavior_Log
-        fields = "__all__"
-
 class QuranRangeSerializer(serializers.Serializer):
     input_type = serializers.ChoiceField(choices=["ayah", "page"])
     passed = serializers.BooleanField(required=False)
