@@ -17,7 +17,8 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Inches, Pt, RGBColor
 
-from .models import Class, Log, QuranRange, Report_Card, User
+from .models import (Assignment, Attendance_Log, Class, QuranRange,
+                     Report_Card, User)
 from .resolvePages import resolvePages
 
 DOCX_CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
@@ -30,7 +31,6 @@ SUBHEAD_FILL = "FFF2CC"
 FONT = "Arial"
 
 MEMORIZATION, REVIEW = 1, 2  # QuranRange.log_type
-PRESENT = 0                  # Log.attendance
 
 SCORE_ROWS = [
     ("Behavior", "behavior_score"),
@@ -70,23 +70,33 @@ def teacher_and_level(classroom):
     return " / ".join(part for part in (names, level) if part)
 
 
-def logs_in_window(student_id, classroom_id, start_date, end_date):
-    logs = Log.objects.filter(student_id=student_id)
+def assignments_in_window(student_id, classroom_id, start_date, end_date):
+    assignments = Assignment.objects.filter(student_id=student_id)
     if classroom_id is not None:
-        logs = logs.filter(logged_by_id=classroom_id)
+        assignments = assignments.filter(classroom_id=classroom_id)
     if start_date:
-        logs = logs.filter(date__gte=start_date)
+        assignments = assignments.filter(date_assigned__gte=start_date)
     if end_date:
-        logs = logs.filter(date__lte=end_date)
-    return logs
+        assignments = assignments.filter(date_assigned__lte=end_date)
+    return assignments
+
+def attendance_in_window(student_id, classroom_id, start_date, end_date):
+    attendance = Attendance_Log.objects.filter(student_id=student_id)
+    if classroom_id is not None:
+        attendance = attendance.filter(classroom_id=classroom_id)
+    if start_date:
+        attendance = attendance.filter(date__gte=start_date)
+    if end_date:
+        attendance = attendance.filter(date__lte=end_date)
+    return attendance
 
 
-def compute_progress(logs):
+def compute_progress(assignments):
     """
     Progress section data. Only ranges marked passed count as memorized /
     reviewed. Returns formatted strings ready to drop into the document.
     """
-    ranges = QuranRange.objects.filter(log__in=logs, passed=True,
+    ranges = QuranRange.objects.filter(assignment__in=assignments, passed=True,
                                        log_type__in=[MEMORIZATION, REVIEW])
     by_type = {MEMORIZATION: [], REVIEW: []}
     for r in ranges:
@@ -101,14 +111,21 @@ def compute_progress(logs):
     return {"memorized": summarize(by_type[MEMORIZATION]), "reviewed": summarize(by_type[REVIEW])}
 
 
-def compute_stats(logs):
-    """Mirrors computeStats() in the teacher portal's ReportGenerator."""
-    present_days, absent_days = set(), set()
-    for log in logs:
-        (present_days if log.attendance == PRESENT else absent_days).add(log.date)
+def compute_stats(assignments, attendance):
+    """Mirrors computeStats() in the teacher portal's ReportGenerator.
 
-    present_logs = [l for l in logs if l.attendance == PRESENT]
-    ranges = QuranRange.objects.filter(log__in=present_logs).select_related("log")
+    Sessions come from assignments; absence data comes from the separate
+    Attendance_Log records for the same window.
+    """
+    session_dates = {a.date_assigned for a in assignments}
+    present_dates = {log.date for log in attendance if log.status == "Present"}
+    absent_dates = {
+        log.date for log in attendance if log.status == "Absent"
+    } - present_dates
+
+    ranges = QuranRange.objects.filter(
+        assignment__in=assignments, log_type__in=[MEMORIZATION, REVIEW]
+    ).select_related("assignment")
 
     ayahs = {MEMORIZATION: 0, REVIEW: 0}
     session_days = {MEMORIZATION: set(), REVIEW: set()}
@@ -116,7 +133,7 @@ def compute_stats(logs):
     for r in ranges:
         count = abs(r.ayah_final - r.ayah_init) + 1
         if r.log_type in ayahs:
-            session_days[r.log_type].add(r.log.date)
+            session_days[r.log_type].add(r.assignment.date_assigned)
             if r.passed:
                 ayahs[r.log_type] += count
         row = breakdown.setdefault(r.surah, {"surah": r.surah, "ayahs": 0, "sessions": 0})
@@ -124,8 +141,8 @@ def compute_stats(logs):
         row["sessions"] += 1
 
     return {
-        "total_sessions": len(present_days),
-        "absent_days": len(absent_days - present_days),
+        "total_sessions": len(session_dates | present_dates),
+        "absent_days": len(absent_dates),
         "total_ayahs_memorized": ayahs[MEMORIZATION],
         "total_ayahs_reviewed": ayahs[REVIEW],
         "memorization_sessions": len(session_days[MEMORIZATION]),
@@ -362,11 +379,11 @@ def build_trimester_report(report_card):
     _trimester_table(doc, trimester_cards(report_card))
 
     if report_card.start_date and report_card.end_date:
-        logs = logs_in_window(student.id, classroom.class_id,
-                              report_card.start_date, report_card.end_date)
+        assignments = assignments_in_window(student.id, classroom.class_id,
+                                             report_card.start_date, report_card.end_date)
         period = (f"{TRIMESTER_TITLES[report_card.trimester]}: "
                   f"{_period(report_card.start_date, report_card.end_date)}")
-        _progress_section(doc, compute_progress(logs), period)
+        _progress_section(doc, compute_progress(assignments), period)
     else:
         _section_heading(doc, "Progress")
         doc.add_paragraph("No trimester date range was saved with this report card, "
@@ -380,8 +397,9 @@ def build_trimester_report(report_card):
 def build_custom_range_report(student, classroom, start_date, end_date):
     """Returns (bytes, filename) for an ad-hoc date range."""
     class_id = classroom.class_id if classroom else None
-    logs = list(logs_in_window(student.id, class_id, start_date, end_date))
-    stats = compute_stats(logs)
+    assignments = list(assignments_in_window(student.id, class_id, start_date, end_date))
+    attendance = list(attendance_in_window(student.id, class_id, start_date, end_date))
+    stats = compute_stats(assignments, attendance)
     period = _period(start_date, end_date)
 
     doc = _new_document()
@@ -402,7 +420,7 @@ def build_custom_range_report(student, classroom, start_date, end_date):
         _write(table.cell(1, i), value, size=11, align=WD_ALIGN_PARAGRAPH.CENTER)
     doc.add_paragraph()
 
-    _progress_section(doc, compute_progress(logs), "")
+    _progress_section(doc, compute_progress(assignments), "")
 
     if stats["surah_breakdown"]:
         doc.add_paragraph()

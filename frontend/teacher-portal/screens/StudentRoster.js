@@ -1,6 +1,8 @@
-// screens/StudentViewScreen.js
+// screens/StudentRoster.js
 // -----------------------------------------------------------------------------
-// Student roster for a class + bulk attendance mode.
+// Student roster for a class + bulk attendance mode (Present / Absent /
+// Excused Absence per student per day, tracked via /log_attendance/ and
+// /attendance/ — fully separate from assignments).
 // Navigates here from Dashboard with:  navigation.navigate('StudentRoster', { course })
 // Tapping a student navigates to:      navigation.navigate('StudentView', { course, student })
 // -----------------------------------------------------------------------------
@@ -23,10 +25,10 @@ import api from '../api.js';
 import { colors, radii, shadow, spacing } from '../constants/theme.js';
 
 const ATTENDANCE_OPTIONS = [
-  { label: 'P', fullLabel: 'Present',  value: 0 },
-  { label: 'A', fullLabel: 'Absent',   value: 1 },
-  { label: 'E', fullLabel: 'Excused',  value: 2 },
-  { label: '—', fullLabel: 'Unmarked', value: null },
+  { label: 'P', fullLabel: 'Present',         value: 'Present' },
+  { label: 'A', fullLabel: 'Absent',          value: 'Absent' },
+  { label: 'E', fullLabel: 'Excused',         value: 'Excused Absence' },
+  { label: '—', fullLabel: 'Unmarked',        value: null },
 ];
 
 function getLocalIsoDate() {
@@ -37,50 +39,6 @@ function getLocalIsoDate() {
 
 function getStudentId(student) {
   return student.id ?? student._id ?? student.user_id;
-}
-
-function normalizeAttendanceCode(attendance) {
-  if (attendance === undefined || attendance === null) return null;
-  if (attendance === 0 || attendance === 'Present' || attendance === 'present') return 0;
-  if (attendance === 1 || attendance === 'Absent' || attendance === 'absent') return 1;
-  if (
-    attendance === 2 ||
-    attendance === 'Excused Absence' ||
-    attendance === 'Excused' ||
-    attendance === 'excused'
-  ) {
-    return 2;
-  }
-  return null;
-}
-
-function extractLogStudentId(log) {
-  return log.student_id ?? log.student?.id ?? log.student;
-}
-
-function extractLogId(log) {
-  return log.log_id ?? log.id;
-}
-
-function extractLogsForDate(data, targetDate) {
-  const flatLogs = [];
-
-  if (Array.isArray(data)) {
-    data.forEach(log => flatLogs.push(log));
-  } else if (data && typeof data === 'object') {
-    Object.entries(data).forEach(([studentId, entries]) => {
-      if (!Array.isArray(entries)) return;
-      entries.forEach(entry => {
-        flatLogs.push({
-          ...entry,
-          student_id: extractLogStudentId(entry) ?? Number(studentId),
-          attendance: entry.attendance ?? 0,
-        });
-      });
-    });
-  }
-
-  return flatLogs.filter(log => !targetDate || log.date === targetDate);
 }
 
 function getStudentName(student) {
@@ -105,7 +63,7 @@ function StudentRow({
   student,
   attendanceMode,
   selectedValue,
-  hasExistingTodayLog,
+  hasRecord,
   submittedStatus,
   onSelectAttendance,
   onPress,
@@ -129,9 +87,9 @@ function StudentRow({
           <Text style={styles.studentName} numberOfLines={1}>
             {fullName}
           </Text>
-          {hasExistingTodayLog && (
+          {hasRecord && (
             <View style={styles.loggedBadge}>
-              <Text style={styles.loggedBadgeText}>Logged</Text>
+              <Text style={styles.loggedBadgeText}>Recorded</Text>
             </View>
           )}
           {submittedStatus === 'saved' && (
@@ -161,9 +119,9 @@ function StudentRow({
                 accessibilityLabel={opt.fullLabel}
                 style={[
                   styles.pillBtn,
-                  active && opt.value === 0 && styles.pillBtnActive,
-                  active && opt.value === 1 && styles.pillBtnAbsent,
-                  active && opt.value === 2 && styles.pillBtnExcused,
+                  active && opt.value === 'Present' && styles.pillBtnActive,
+                  active && opt.value === 'Absent' && styles.pillBtnAbsent,
+                  active && opt.value === 'Excused Absence' && styles.pillBtnExcused,
                   active && opt.value === null && styles.pillBtnUnmarked,
                 ]}
               >
@@ -185,18 +143,19 @@ export default function StudentView({ route, navigation }) {
   const { course } = route.params;
   const classId = course.class_id ?? course.id;
 
-  const [students, setStudents]             = useState([]);
-  const [loading, setLoading]               = useState(true);
-  const [loadingLogs, setLoadingLogs]       = useState(false);
-  const [error, setError]                   = useState(null);
-  const [search, setSearch]                 = useState('');
+  const [students, setStudents]                 = useState([]);
+  const [loading, setLoading]                   = useState(true);
+  const [loadingAttendance, setLoadingAttendance] = useState(false);
+  const [error, setError]                       = useState(null);
+  const [search, setSearch]                     = useState('');
 
-  const [attendanceMode, setAttendanceMode] = useState(false);
-  const [todayLogsByStudent, setTodayLogsByStudent] = useState({});
-  const [attendanceMap, setAttendanceMap]   = useState({}); // 0 | 1 | 2 | null
-  const [dirtyMap, setDirtyMap]             = useState({});
-  const [submissionMap, setSubmissionMap]   = useState({});
-  const [submitting, setSubmitting]         = useState(false);
+  const [attendanceMode, setAttendanceMode]         = useState(false);
+  // studentId -> existing attendance record for today ({ attendance, attendance_log_id })
+  const [attendanceByStudent, setAttendanceByStudent] = useState({});
+  const [attendanceMap, setAttendanceMap]       = useState({}); // 'Present' | 'Absent' | 'Excused Absence' | null
+  const [dirtyMap, setDirtyMap]                   = useState({});
+  const [submissionMap, setSubmissionMap]         = useState({});
+  const [submitting, setSubmitting]               = useState(false);
 
   const todayIso = useMemo(() => getLocalIsoDate(), []);
 
@@ -205,54 +164,39 @@ export default function StudentView({ route, navigation }) {
     return token ? { Authorization: `Bearer ${token}` } : undefined;
   }, []);
 
-  const fetchTodayLogsForClass = useCallback(
+  const fetchAttendanceForClass = useCallback(
     async roster => {
-      setLoadingLogs(true);
+      setLoadingAttendance(true);
       try {
         const headers = await getAuthHeaders();
-        let logs = [];
-
-        try {
-          const response = await api.get(`/class_logs/${classId}/`, {
-            params: { date: todayIso },
-            headers,
-          });
-          logs = extractLogsForDate(response.data, todayIso);
-        } catch (classLogsErr) {
-          const fallback = await api.get('/get_logs/', {
-            params: { class_id: classId, date: todayIso },
-            headers,
-          });
-          logs = extractLogsForDate(fallback.data, todayIso);
-        }
-
-        const byStudent = {};
-        logs.forEach(log => {
-          const sid = extractLogStudentId(log);
-          if (sid != null) byStudent[String(sid)] = log;
+        const response = await api.get('/attendance/', {
+          params: { class_id: classId, date: todayIso },
+          headers,
         });
-        setTodayLogsByStudent(byStudent);
+
+        const byStudent = response.data && typeof response.data === 'object'
+          ? response.data
+          : {};
+        setAttendanceByStudent(byStudent);
 
         const nextAttendance = {};
         roster.forEach(student => {
           const sid = getStudentId(student);
           if (sid == null) return;
           const existing = byStudent[String(sid)];
-          nextAttendance[sid] = existing
-            ? normalizeAttendanceCode(existing.attendance)
-            : null;
+          nextAttendance[sid] = existing?.attendance ?? null;
         });
         setAttendanceMap(nextAttendance);
         setDirtyMap({});
         setSubmissionMap({});
       } catch (err) {
-        console.error('Failed to load today logs for attendance:', err);
+        console.error('Failed to load today\'s attendance:', err);
         Alert.alert(
-          'Could Not Load Today’s Logs',
-          'Students without confirmed records stay unmarked. Saving may replace existing logs if a collision occurs.'
+          'Could Not Load Today’s Attendance',
+          'Students without records stay unmarked. Saving may overwrite existing records for the day.'
         );
       } finally {
-        setLoadingLogs(false);
+        setLoadingAttendance(false);
       }
     },
     [classId, getAuthHeaders, todayIso]
@@ -273,14 +217,14 @@ export default function StudentView({ route, navigation }) {
         if (sid != null) defaults[sid] = null;
       });
       setAttendanceMap(defaults);
-      await fetchTodayLogsForClass(list);
+      await fetchAttendanceForClass(list);
     } catch (err) {
       console.error(err);
       setError(err.message || 'Failed to fetch student roster.');
     } finally {
       setLoading(false);
     }
-  }, [course.id, fetchTodayLogsForClass, getAuthHeaders]);
+  }, [course.id, fetchAttendanceForClass, getAuthHeaders]);
 
   useEffect(() => {
     fetchStudents();
@@ -292,7 +236,7 @@ export default function StudentView({ route, navigation }) {
       return;
     }
     setAttendanceMode(true);
-    await fetchTodayLogsForClass(students);
+    await fetchAttendanceForClass(students);
   };
 
   const filtered = useMemo(() => {
@@ -309,9 +253,9 @@ export default function StudentView({ route, navigation }) {
     students.forEach(s => {
       const sid = getStudentId(s);
       const val = attendanceMap[sid] ?? null;
-      if (val === 0) present += 1;
-      else if (val === 1) absent += 1;
-      else if (val === 2) excused += 1;
+      if (val === 'Present') present += 1;
+      else if (val === 'Absent') absent += 1;
+      else if (val === 'Excused Absence') excused += 1;
       else unmarked += 1;
     });
     return { present, absent, excused, unmarked };
@@ -334,9 +278,9 @@ export default function StudentView({ route, navigation }) {
     students.forEach(s => {
       const sid = getStudentId(s);
       if (sid == null) return;
-      nextAttendance[sid] = 0;
-      const existing = todayLogsByStudent[String(sid)];
-      if (!existing || normalizeAttendanceCode(existing.attendance) !== 0) {
+      nextAttendance[sid] = 'Present';
+      const existing = attendanceByStudent[String(sid)];
+      if (!existing || existing.attendance !== 'Present') {
         nextDirty[sid] = true;
       }
     });
@@ -353,8 +297,8 @@ export default function StudentView({ route, navigation }) {
       if (sid == null) return false;
       if (submissionMap[sid] === 'saved') return false;
       const selected = attendanceMap[sid] ?? null;
-      if (selected === null) return false; // Never create/update logs for unmarked students
-      const existing = todayLogsByStudent[String(sid)];
+      if (selected === null) return false; // Never record attendance for unmarked students
+      const existing = attendanceByStudent[String(sid)];
       return !existing || Boolean(dirtyMap[sid]);
     });
 
@@ -374,77 +318,45 @@ export default function StudentView({ route, navigation }) {
         targets.map(async student => {
           const sid = getStudentId(student);
           const attendance = attendanceMap[sid];
-          const existing = todayLogsByStudent[String(sid)];
-          const existingId = existing ? extractLogId(existing) : null;
-
-          if (existing && existingId != null) {
-            const response = await api.post(
-              '/update_log/',
-              {
-                log_id: existingId,
-                attendance,
-              },
-              { headers }
-            );
-            return {
-              sid,
-              action: 'updated',
-              log: {
-                ...existing,
-                id: response.data?.id ?? existingId,
-                log_id: response.data?.id ?? existingId,
-                attendance,
-              },
-            };
-          }
 
           const response = await api.post(
-            '/create_log/',
+            '/log_attendance/',
             {
               student_id: sid,
-              class_id: classId,
+              classroom_id: classId,
               attendance,
-              behavior: null,
-              comments: '',
               date: todayIso,
-              ranges: [],
             },
             { headers }
           );
 
-          const createdId = response.data?.id;
           return {
             sid,
-            action: 'created',
-            log: {
-              id: createdId,
-              log_id: createdId,
+            record: {
+              attendance_log_id: response.data?.attendance_log_id,
               student_id: sid,
-              class_id: classId,
-              date: todayIso,
+              classroom_id: classId,
               attendance,
-              ranges: [],
+              date: todayIso,
             },
           };
         })
       );
 
       const nextStatus = { ...submissionMap };
-      const nextLogsByStudent = { ...todayLogsByStudent };
+      const nextAttendanceByStudent = { ...attendanceByStudent };
       const nextDirty = { ...dirtyMap };
 
-      let createdCount = 0;
-      let updatedCount = 0;
+      let savedCount = 0;
       let failCount = 0;
 
       results.forEach((res, idx) => {
         const sid = getStudentId(targets[idx]);
         if (res.status === 'fulfilled') {
           nextStatus[sid] = 'saved';
-          nextLogsByStudent[String(sid)] = res.value.log;
+          nextAttendanceByStudent[String(sid)] = res.value.record;
           delete nextDirty[sid];
-          if (res.value.action === 'created') createdCount += 1;
-          else updatedCount += 1;
+          savedCount += 1;
         } else {
           nextStatus[sid] = 'error';
           failCount += 1;
@@ -452,19 +364,19 @@ export default function StudentView({ route, navigation }) {
       });
 
       setSubmissionMap(nextStatus);
-      setTodayLogsByStudent(nextLogsByStudent);
+      setAttendanceByStudent(nextAttendanceByStudent);
       setDirtyMap(nextDirty);
 
       if (failCount === 0) {
         Alert.alert(
           'Attendance Saved',
-          `Created ${createdCount} new log${createdCount === 1 ? '' : 's'} and updated ${updatedCount} existing log${updatedCount === 1 ? '' : 's'} for ${todayIso}.`
+          `Saved attendance for ${savedCount} student${savedCount === 1 ? '' : 's'} for ${todayIso}.`
         );
         setAttendanceMode(false);
       } else {
         Alert.alert(
           'Partial Save',
-          `${createdCount + updatedCount} saved, ${failCount} failed. Tap Save Attendance again to retry failed students.`
+          `${savedCount} saved, ${failCount} failed. Tap Save Attendance again to retry failed students.`
         );
       }
     } finally {
@@ -502,18 +414,18 @@ export default function StudentView({ route, navigation }) {
             <Text style={styles.countText}>A: {counts.absent}</Text>
             <Text style={styles.countText}>E: {counts.excused}</Text>
             <Text style={styles.countText}>U: {counts.unmarked}</Text>
-            {loadingLogs && <ActivityIndicator size="small" color={colors.primary} />}
+            {loadingAttendance && <ActivityIndicator size="small" color={colors.primary} />}
             <TouchableOpacity onPress={markAllPresent} style={styles.markAllBtn}>
               <Text style={styles.markAllText}>All Present</Text>
             </TouchableOpacity>
           </View>
           <TouchableOpacity
-            style={[styles.saveBtn, (submitting || loadingLogs) && styles.saveBtnDisabled]}
+            style={[styles.saveBtn, (submitting || loadingAttendance) && styles.saveBtnDisabled]}
             onPress={handleSubmitAttendance}
-            disabled={submitting || loadingLogs}
+            disabled={submitting || loadingAttendance}
           >
             <Text style={styles.saveBtnText}>
-              {submitting ? 'Saving Logs…' : 'Save Attendance'}
+              {submitting ? 'Saving…' : 'Save Attendance'}
             </Text>
           </TouchableOpacity>
         </View>
@@ -549,22 +461,19 @@ export default function StudentView({ route, navigation }) {
           keyExtractor={item => String(getStudentId(item))}
           renderItem={({ item }) => {
             const sid = getStudentId(item);
-            const existingTodayLog = todayLogsByStudent[String(sid)] ?? null;
+            const existingRecord = attendanceByStudent[String(sid)] ?? null;
             return (
               <StudentRow
                 student={item}
                 attendanceMode={attendanceMode}
                 selectedValue={attendanceMap[sid] ?? null}
-                hasExistingTodayLog={Boolean(existingTodayLog)}
+                hasRecord={Boolean(existingRecord)}
                 submittedStatus={submissionMap[sid]}
                 onSelectAttendance={val => setStudentAttendance(sid, val)}
                 onPress={() =>
                   navigation.navigate('StudentView', {
                     course,
                     student: item,
-                    date: todayIso,
-                    existingTodayLog,
-                    skipAttendanceStep: Boolean(existingTodayLog),
                   })
                 }
               />

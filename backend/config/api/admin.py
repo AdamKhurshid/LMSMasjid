@@ -7,4 +7,6 @@ from .models import *
 admin.site.register(User)
 admin.site.register(Class)
 admin.site.register(Announcement)
-admin.site.register(Log)
+admin.site.register(Assignment)
+admin.site.register(QuranRange)
+admin.site.register(Attendance_Log)

@@ -51,7 +51,7 @@ export default function Dashboard({ navigation }) {
     <DashboardShell
       userLabel={teacher?.username ?? 'Teacher'}
       greeting={`Teacher ${teacher?.username ?? ''}`}
-      subGreeting="Al-Hidaya Teacher Portal Dashboard — Manage your active classes and student logs."
+      subGreeting="Al-Hidaya Teacher Portal Dashboard — Manage your active classes, assignments, and attendance."
       stats={stats}
       courses={courses}
       announcements={announcements}

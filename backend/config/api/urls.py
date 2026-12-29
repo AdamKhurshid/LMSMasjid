@@ -18,18 +18,26 @@ urlpatterns = [
     path("current_user/", CurrentUser.as_view(), name="current_user"),
     path("announcements/", AnnouncementListView.as_view(), name="announcements"),
     path("select_students/<int:class_id>/", StudentListView.as_view(), name="student_list"),
-    path("create_log/", CreateLogView.as_view(), name="create_log"),
-    path("update_log/", UpdateLogView.as_view(), name='update_log'),
-    path("delete_log/", DeleteLogView.as_view(), name='delete_log'),
-    path("class_logs/<int:class_id>/", ClassLogsView.as_view(), name="class_logs"),
-
-    path("get_logs/", GetLogsView.as_view(), name='get_logs'),
+    path("create_assignment/", CreateAssignmentView.as_view(), name="create_assignment"),
+    path("update_assignment/", UpdateAssignmentView.as_view(), name="update_assignment"),
+    path("delete_assignment/", DeleteAssignmentView.as_view(), name="delete_assignment"),
+    path("grade_range/", GradeRangeView.as_view(), name="grade_range"),
+    path("class_assignments/<int:class_id>/", ClassAssignmentsView.as_view(), name="class_assignments"),
+    path("get_assignments/", GetAssignmentsView.as_view(), name="get_assignments"),
+    path("log_attendance/", LogAttendanceView.as_view(), name="log_attendance"),
+    path("attendance/", GetAttendanceView.as_view(), name="attendance"),
     path("report-card/", ReportCardListCreateView.as_view(), name="report-card-list-create"),
     path("report-card/<int:id>/docx/", ReportCardDocxView.as_view(), name="report-card-docx"),
     path("report/custom/docx/", CustomRangeReportDocxView.as_view(), name="custom-range-report-docx"),
     
     path("stats/student/", StudentClassStatsView.as_view(), name="student_class_stats"),
     path("stats/class/<int:class_id>/", ClassAverageStatsView.as_view(), name="class_average_stats"),
+
+    # Parent portal
+    path("parent/children/", ParentChildrenView.as_view(), name="parent_children"),
+    path("parent/notification_settings/", ParentNotificationSettingsView.as_view(), name="parent_notification_settings"),
+    path("parent/assignments/", ParentAssignmentsView.as_view(), name="parent_assignments"),
+    path("parent/memorization_timeline/", ParentMemorizationTimelineView.as_view(), name="parent_memorization_timeline"),
     path("conference/availability/",ConferenceAvailabilityListCreateView.as_view(),name="conference_availability_list_create"),
     path("conference/availability/<int:slot_id>/",ConferenceAvailabilityDetailView.as_view(),name="conference_availability_detail"),
 

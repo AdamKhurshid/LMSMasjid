@@ -129,13 +129,10 @@ export default function CourseView({ route, navigation }) {
         { label: 'Class ID', value: formatMetric(stats.class_id ?? courseId) },
         { label: 'Total Students', value: formatMetric(stats.student_count) },
         { label: 'Active Students', value: formatMetric(stats.active_student_count) },
-        {
-          label: 'Avg Unexcused Absence',
-          value: formatMetric(stats.avg_unexcused_absence_pct, '%'),
-        },
+        { label: 'Avg Attendance', value: formatMetric(stats.avg_attendance_pct, '%') },
+        { label: 'Avg Assignment Score', value: formatMetric(stats.avg_score) },
         { label: 'Avg Memorized Pages', value: formatMetric(stats.avg_memorized_pages) },
         { label: 'Avg Reviewed Pages', value: formatMetric(stats.avg_reviewed_pages) },
-        { label: 'Avg Behavior', value: formatMetric(stats.avg_behavior) },
       ]
     : [];
 

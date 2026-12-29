@@ -1,5 +1,18 @@
+// screens/StudentView.js
+// -----------------------------------------------------------------------------
+// Assignment view for a single student.
+//
+// Replaces the old log-based screen. Assignments are fetched from
+// GET /get_assignments/?class_id=&student_id=, uncompleted ones are shown
+// first (then ordered by due date). Tapping an assignment expands it to
+// show the start/due dates, overdue status, and every Quran range with
+// individual pass/fail grading (POST /grade_range/). A button at the top of
+// the list opens the create-assignment form.
+// -----------------------------------------------------------------------------
+
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  ActivityIndicator,
   Alert,
   Modal,
   Pressable,
@@ -10,14 +23,27 @@ import {
   View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
+import { Ionicons } from '@expo/vector-icons';
 
-import { AddLogForm, TodayLogStatusCard } from '../components/AddLogForm';
-import { ReportGenerator } from '../components/ReportGenerator';
+import { CreateAssignmentForm } from '../components/CreateAssignmentForm';
 import { brand } from '../constants/brand';
 import { colors, fonts, radii, shadow, spacing } from '../constants/theme';
 import { quranSurahs } from '../data/quran';
 import api from '../api.js';
+
+const MONTHS = [
+  'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+  'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+];
+
+// Backend sends range.log_type as a string label ("reading" / "memorization"
+// / "review" / "unknown").
+const LOG_TYPE_LABELS = {
+  reading: 'Reading',
+  memorization: 'Memorization',
+  review: 'Review',
+  unknown: 'Quran',
+};
 
 function getLocalIsoDate() {
   const now = new Date();
@@ -25,139 +51,264 @@ function getLocalIsoDate() {
   return new Date(now.getTime() - offsetMs).toISOString().slice(0, 10);
 }
 
-const LOG_TYPE_LABELS = {
-  0: 'Reading',
-  1: 'Memorization',
-  2: 'Review',
-  reading: 'Reading',
-  memorization: 'Memorization',
-  review: 'Review',
-};
-
-const ATTENDANCE_LABELS = {
-  0: 'Present',
-  1: 'Absent',
-  2: 'Excused Absence',
-};
-
-const LOG_TYPE_TO_INT = {
-  reading: 0,
-  memorization: 1,
-  review: 2,
-  0: 0,
-  1: 1,
-  2: 2,
-};
-
-function isPresentLog(log) {
-  return !!log && (log.attendance === undefined || log.attendance === null || log.attendance === 0);
-}
-
-function isAbsentLog(log) {
-  return !!log && log.attendance !== undefined && log.attendance !== null && log.attendance !== 0;
-}
-
-function getLogsForDate(logs, date) {
-  return logs.filter(l => l.date === date);
-}
-
 function surahName(number) {
   return quranSurahs.find(s => s.number === number)?.name ?? `Surah ${number}`;
 }
 
-function flattenRanges(logs) {
-  return logs.flatMap(log =>
-    (log.ranges ?? []).map(range => ({
-      ...range,
-      logId: log.id ?? log.log_id,
-      date: log.date,
-    }))
-  );
+function formatIsoDate(iso) {
+  if (!iso || typeof iso !== 'string') return '—';
+  const [y, m, d] = iso.split('-').map(Number);
+  if (!y || !m || !d) return iso;
+  return `${MONTHS[m - 1]} ${d}, ${y}`;
 }
 
-function toAttendanceCode(attendance) {
-  if (attendance === 1 || attendance === 'Absent') return 1;
-  if (attendance === 2 || attendance === 'Excused Absence' || attendance === 'Excused') return 2;
-  return 0;
+function isOverdue(assignment, todayIso) {
+  return !assignment.completed && Boolean(assignment.date_due) && assignment.date_due < todayIso;
 }
 
-function toRangeWritePayload(range) {
-  const logType = LOG_TYPE_TO_INT[range.log_type] ?? 1;
-  if (range.input_type === 'page') {
-    return {
-      input_type: 'page',
-      log_type: logType,
-      passed: Boolean(range.passed),
-      page_init: Number(range.page_init),
-      page_final: Number(range.page_final),
-    };
+// Uncompleted first, then by due date (earliest first), newest id first.
+function sortAssignments(list) {
+  return [...list].sort((a, b) => {
+    if (Boolean(a.completed) !== Boolean(b.completed)) {
+      return a.completed ? 1 : -1;
+    }
+    const dueA = a.date_due ?? '';
+    const dueB = b.date_due ?? '';
+    if (dueA !== dueB) return dueA < dueB ? -1 : 1;
+    return (b.assignment_id ?? b.id ?? 0) - (a.assignment_id ?? a.id ?? 0);
+  });
+}
+
+function assignmentTypeLabel(assignment) {
+  const ranges = assignment.ranges ?? [];
+  if (ranges.length === 0) return 'Quran Assignment';
+  const types = new Set(ranges.map(r => r.log_type ?? 'unknown'));
+  if (types.size === 1) {
+    const [only] = [...types];
+    return LOG_TYPE_LABELS[only] ?? only;
   }
-  return {
-    input_type: 'ayah',
-    log_type: logType,
-    passed: Boolean(range.passed),
-    surah: Number(range.surah),
-    ayah_init: Number(range.ayah_init),
-    ayah_final: Number(range.ayah_final),
-  };
+  return 'Mixed';
+}
+
+function rangeLabel(range) {
+  if (range.surah == null) return 'Range';
+  const name = surahName(range.surah);
+  return `${name} · ${range.ayah_init}–${range.ayah_final}`;
 }
 
 // ---------------------------------------------------------------------------
 // Sub-components
 // ---------------------------------------------------------------------------
-function RangeGroupSection({ title, ranges, highlighted = false, onEditRange, onDeleteRange }) {
-  const groups = [];
-  const groupsByType = {};
-  ranges.forEach(range => {
-    const key = range.log_type ?? 'unknown';
-    if (!groupsByType[key]) {
-      groupsByType[key] = { log_type: key, items: [] };
-      groups.push(groupsByType[key]);
-    }
-    groupsByType[key].items.push(range);
-  });
+function StatusBadge({ assignment, todayIso }) {
+  if (assignment.completed) {
+    return (
+      <View style={[styles.statusBadge, styles.statusBadgeDone]}>
+        <Ionicons name="checkmark-circle" size={13} color={colors.success} />
+        <Text style={[styles.statusBadgeText, { color: colors.success }]}>Completed</Text>
+      </View>
+    );
+  }
+  if (isOverdue(assignment, todayIso)) {
+    return (
+      <View style={[styles.statusBadge, styles.statusBadgeOverdue]}>
+        <Ionicons name="alert-circle" size={13} color={colors.danger} />
+        <Text style={[styles.statusBadgeText, { color: colors.danger }]}>Overdue</Text>
+      </View>
+    );
+  }
+  return (
+    <View style={[styles.statusBadge, styles.statusBadgeOpen]}>
+      <Text style={[styles.statusBadgeText, { color: colors.warning }]}>Open</Text>
+    </View>
+  );
+}
+
+function RangeRow({ range, grading, onGrade }) {
+  const passed = range.passed;
+  return (
+    <View style={styles.rangeRow}>
+      <View style={styles.rangeRowInfo}>
+        <Text style={styles.rangeRowText} numberOfLines={1}>
+          {rangeLabel(range)}
+        </Text>
+        <Text style={styles.rangeRowMeta}>
+          {LOG_TYPE_LABELS[range.log_type] ?? range.log_type ?? 'Quran'}
+        </Text>
+      </View>
+
+      <View style={[
+        styles.rangeStateBadge,
+        { backgroundColor: passed === true ? colors.successBg : passed === false ? colors.dangerBg : colors.background },
+      ]}>
+        <Text style={[
+          styles.rangeStateText,
+          { color: passed === true ? colors.success : passed === false ? colors.danger : colors.textMuted },
+        ]}>
+          {passed === true ? 'PASS' : passed === false ? 'FAIL' : 'UNGRADED'}
+        </Text>
+      </View>
+
+      <View style={styles.rangeGradeButtons}>
+        <TouchableOpacity
+          style={[styles.gradeBtn, styles.gradeBtnPass, passed === true && styles.gradeBtnPassActive]}
+          onPress={() => onGrade(range, true)}
+          disabled={grading}
+          hitSlop={4}
+          accessibilityRole="button"
+          accessibilityLabel={`Mark ${rangeLabel(range)} as passed`}
+        >
+          <Ionicons name="checkmark" size={15} color={passed === true ? colors.textOnPrimary : colors.success} />
+        </TouchableOpacity>
+        <TouchableOpacity
+          style={[styles.gradeBtn, styles.gradeBtnFail, passed === false && styles.gradeBtnFailActive]}
+          onPress={() => onGrade(range, false)}
+          disabled={grading}
+          hitSlop={4}
+          accessibilityRole="button"
+          accessibilityLabel={`Mark ${rangeLabel(range)} as failed`}
+        >
+          <Ionicons name="close" size={15} color={passed === false ? colors.textOnPrimary : colors.danger} />
+        </TouchableOpacity>
+        <TouchableOpacity
+          style={styles.gradeBtn}
+          onPress={() => onGrade(range, null)}
+          disabled={grading || passed === null}
+          hitSlop={4}
+          accessibilityRole="button"
+          accessibilityLabel={`Clear grade for ${rangeLabel(range)}`}
+        >
+          <Ionicons name="refresh" size={13} color={colors.textMuted} />
+        </TouchableOpacity>
+      </View>
+    </View>
+  );
+}
+
+function AssignmentCard({
+  assignment,
+  todayIso,
+  expanded,
+  gradingRangeId,
+  onToggleExpand,
+  onGrade,
+  onDelete,
+  onToggleComplete,
+}) {
+  const assignmentId = assignment.assignment_id ?? assignment.id;
+  const ranges = assignment.ranges ?? [];
+  const overdue = isOverdue(assignment, todayIso);
 
   return (
-    <View style={[styles.rangesSection, highlighted && styles.rangesSectionHighlighted]}>
-      <Text style={[styles.rangesSectionTitle, highlighted && styles.rangesSectionTitleHighlighted]}>
-        {title}
-      </Text>
-      {groups.map(group => (
-        <View key={group.log_type} style={styles.rangeTypeGroup}>
-          <Text style={styles.rangeTypeLabel}>
-            {LOG_TYPE_LABELS[group.log_type] ?? group.log_type}
+    <View style={[styles.assignmentCard, overdue && styles.assignmentCardOverdue]}>
+      {/* Header row */}
+      <TouchableOpacity
+        style={styles.assignmentHeader}
+        onPress={onToggleExpand}
+        activeOpacity={0.7}
+        accessibilityRole="button"
+        accessibilityLabel={`Assignment: ${assignmentTypeLabel(assignment)}`}
+      >
+        <View style={styles.assignmentHeaderText}>
+          <View style={styles.assignmentTitleRow}>
+            <Text style={styles.assignmentTitle} numberOfLines={1}>
+              {assignmentTypeLabel(assignment)}
+            </Text>
+            <StatusBadge assignment={assignment} todayIso={todayIso} />
+          </View>
+          <Text style={styles.assignmentMeta} numberOfLines={1}>
+            Assigned {formatIsoDate(assignment.date_assigned)} · Due {formatIsoDate(assignment.date_due)}
           </Text>
-          {group.items.map((range, idx) => (
-            <View
-              key={`${range.logId}-${idx}`}
-              style={[styles.rangeItemRow, idx === group.items.length - 1 && { borderBottomWidth: 0 }]}
-            >
-              <Text style={styles.rangeItemText} numberOfLines={1}>
-                {surahName(range.surah)} · {range.ayah_init}–{range.ayah_final}
-              </Text>
-              <View style={styles.rangeItemActions}>
-                <View style={[
-                  styles.rangeBadge,
-                  { backgroundColor: range.passed ? colors.successBg : colors.dangerBg },
-                ]}>
-                  <Text style={[
-                    styles.rangeBadgeText,
-                    { color: range.passed ? colors.success : colors.danger },
-                  ]}>
-                    {range.passed ? 'PASS' : 'FAIL'}
-                  </Text>
-                </View>
-                <TouchableOpacity onPress={() => onEditRange(range.logId)} hitSlop={8} style={styles.rangeItemIconBtn}>
-                  <Ionicons name="pencil-outline" size={16} color={colors.primary} />
-                </TouchableOpacity>
-                <TouchableOpacity onPress={() => onDeleteRange(range.logId)} hitSlop={8} style={styles.rangeItemIconBtn}>
-                  <Ionicons name="trash-outline" size={16} color={colors.danger} />
-                </TouchableOpacity>
-              </View>
-            </View>
-          ))}
+          <Text style={styles.assignmentSubMeta}>
+            {ranges.length === 0
+              ? 'No ranges yet'
+              : `${ranges.length} range${ranges.length === 1 ? '' : 's'}`}
+            {assignment.score != null ? ` · Score ${assignment.score}` : ''}
+          </Text>
         </View>
-      ))}
+        <View style={styles.assignmentHeaderActions}>
+          <TouchableOpacity
+            onPress={onDelete}
+            hitSlop={8}
+            accessibilityRole="button"
+            accessibilityLabel="Delete assignment"
+            style={styles.iconBtn}
+          >
+            <Ionicons name="trash-outline" size={18} color={colors.danger} />
+          </TouchableOpacity>
+          <Ionicons
+            name={expanded ? 'chevron-up' : 'chevron-down'}
+            size={18}
+            color={colors.textMuted}
+          />
+        </View>
+      </TouchableOpacity>
+
+      {/* Expanded detail */}
+      {expanded && (
+        <View style={styles.assignmentDetail}>
+          <View style={styles.detailDates}>
+            <View style={styles.detailDateItem}>
+              <Text style={styles.detailDateLabel}>Date made</Text>
+              <Text style={styles.detailDateValue}>{formatIsoDate(assignment.date_assigned)}</Text>
+            </View>
+            <View style={styles.detailDateItem}>
+              <Text style={styles.detailDateLabel}>Date due</Text>
+              <Text style={[styles.detailDateValue, overdue && { color: colors.danger }]}>
+                {formatIsoDate(assignment.date_due)}
+              </Text>
+            </View>
+            <View style={styles.detailDateItem}>
+              <Text style={styles.detailDateLabel}>Status</Text>
+              <Text style={[
+                styles.detailDateValue,
+                { color: assignment.completed ? colors.success : overdue ? colors.danger : colors.warning },
+              ]}>
+                {assignment.completed ? 'Completed' : overdue ? 'Overdue' : 'Open'}
+              </Text>
+            </View>
+          </View>
+
+          {gradingRangeId != null && (
+            <View style={styles.gradingRow}>
+              <ActivityIndicator size="small" color={colors.primary} />
+              <Text style={styles.gradingText}>Saving grade…</Text>
+            </View>
+          )}
+
+          {ranges.length === 0 ? (
+            <Text style={styles.emptyRangesText}>
+              No Quran ranges on this assignment yet.
+            </Text>
+          ) : (
+            <View>
+              <Text style={styles.rangesHeading}>Ranges — grade each individually</Text>
+              {ranges.map(range => (
+                <RangeRow
+                  key={range.id}
+                  range={range}
+                  grading={gradingRangeId === range.id}
+                  onGrade={onGrade}
+                />
+              ))}
+            </View>
+          )}
+
+          <TouchableOpacity
+            style={styles.completeToggleBtn}
+            onPress={onToggleComplete}
+            accessibilityRole="button"
+          >
+            <Ionicons
+              name={assignment.completed ? 'toggle-outline' : 'checkbox-outline'}
+              size={17}
+              color={assignment.completed ? colors.textMuted : colors.primary}
+            />
+            <Text style={styles.completeToggleText}>
+              {assignment.completed ? 'Reopen assignment' : 'Mark complete manually'}
+            </Text>
+          </TouchableOpacity>
+        </View>
+      )}
     </View>
   );
 }
@@ -165,178 +316,155 @@ function RangeGroupSection({ title, ranges, highlighted = false, onEditRange, on
 // ---------------------------------------------------------------------------
 // Main screen
 // ---------------------------------------------------------------------------
-export default function AddLogScreen({ navigation, route }) {
-  const {
-    course,
-    student,
-    date,
-    existingTodayLog: routeTodayLog = null,
-    skipAttendanceStep: routeSkipAttendance = false,
-  } = route.params ?? {};
+export default function StudentAssignmentsScreen({ navigation, route }) {
+  const { course, student } = route.params ?? {};
 
-  const classId = course?.class_id ?? course?.id;
+  const classId = course?.class_id ?? course?.id ?? course?.classId;
   const className = course?.title ?? course?.name ?? course?.class_name ?? 'Class';
-  const targetDate = date ?? getLocalIsoDate();
+  const selectedId = student?.id ?? student?.student_id;
 
-  const [allLogs, setAllLogs] = useState({});
-  const [selectedId] = useState(student?.id);
-  const [viewingHistory, setViewingHistory] = useState(false);
-  const [viewingReport, setViewingReport] = useState(false);
-  const [editingLogId, setEditingLogId] = useState(null);
+  const todayIso = useMemo(() => getLocalIsoDate(), []);
 
-  const studentLogs = allLogs[selectedId] ?? [];
-  const fetchedTodayLogs = getLogsForDate(studentLogs, targetDate);
+  const [assignments, setAssignments] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [expandedId, setExpandedId] = useState(null);
+  const [gradingRangeId, setGradingRangeId] = useState(null);
+  const [showCreateForm, setShowCreateForm] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
 
-  // Use fetched log if available, falling back to the route param passed from StudentViewScreen
-  const primaryTodayLog =
-    fetchedTodayLogs[0] ??
-    (routeTodayLog && routeTodayLog.date === targetDate ? routeTodayLog : null);
+  const studentDisplayName = student?.first_name
+    ? `${student.first_name} ${student.last_name ?? ''}`.trim()
+    : student?.name ?? 'Student';
 
-  const effectiveTodayLogs = primaryTodayLog ? [primaryTodayLog] : [];
-  const todayPresentLogs = effectiveTodayLogs.filter(isPresentLog);
-
-  // A partial log is created when Attendance marks a student "Present" with 0 ranges yet
-  const isPartialTodayLog =
-    Boolean(primaryTodayLog) &&
-    isPresentLog(primaryTodayLog) &&
-    (primaryTodayLog.ranges?.length ?? 0) === 0;
-
-  const hasTodayLog = Boolean(primaryTodayLog);
-
-  // Open the form automatically when:
-  // 1) No log exists for today yet (creates today's log), OR
-  // 2) Today's log is a partial Present log with no ranges yet (completes today's log), OR
-  // 3) Teacher explicitly tapped Edit on today's log or a history entry.
-  const showForm = !hasTodayLog || isPartialTodayLog || Boolean(editingLogId);
-
-  const activeEditLogId =
-    editingLogId ??
-    (isPartialTodayLog ? (primaryTodayLog?.id ?? primaryTodayLog?.log_id) : null);
-
-  const editingLog = activeEditLogId
-    ? studentLogs.find(l => (l.id ?? l.log_id) === activeEditLogId) ??
-      (primaryTodayLog && (primaryTodayLog.id ?? primaryTodayLog.log_id) === activeEditLogId
-        ? primaryTodayLog
-        : null)
-    : null;
-
-  const todaysRanges = flattenRanges(todayPresentLogs);
-
-  const recentRanges = flattenRanges(
-    studentLogs
-      .filter(l => l.date !== targetDate && isPresentLog(l))
-      .sort((a, b) => (a.date < b.date ? 1 : -1))
-  ).slice(0, 4);
-
-  const selectedStudent = student;
-  const studentDisplayName = selectedStudent?.first_name
-    ? `${selectedStudent.first_name} ${selectedStudent.last_name ?? ''}`.trim()
-    : selectedStudent?.name ?? 'Student';
-
-  const fetchLogs = useCallback(async () => {
-    if (!classId) return;
-    try {
-      const response = await api.get('/get_logs/', {
-        params: { class_id: classId },
-      });
-      setAllLogs(response.data ?? {});
-    } catch (error) {
-      console.error(error);
-    }
-  }, [classId]);
-
-  useEffect(() => {
-    fetchLogs();
-  }, [fetchLogs]);
-
-  const normalizedInitialData = useMemo(() => {
-    if (!editingLog) return undefined;
-    return {
-      id: editingLog.id ?? editingLog.log_id,
-      log_id: editingLog.log_id ?? editingLog.id,
-      attendance: isAbsentLog(editingLog)
-        ? ATTENDANCE_LABELS[editingLog.attendance] ?? 'Absent'
-        : 'Present',
-      behavior: editingLog.behavior ?? 5,
-      comments: editingLog.comments ?? '',
-      ranges: (editingLog.ranges ?? []).map(r => ({
-        input_type: 'ayah',
-        ...r,
-        log_type: LOG_TYPE_TO_INT[r.log_type] ?? 1,
-        surahName: surahName(r.surah),
-      })),
-    };
-  }, [editingLog]);
-
-  async function handleAddLog(newLog) {
-    // Hard guard: if a log already exists for today, update it instead of creating a duplicate
-    if (hasTodayLog) {
-      const existingId = primaryTodayLog?.id ?? primaryTodayLog?.log_id;
-      if (existingId) {
-        await handleUpdateLog(existingId, newLog);
-      }
+  const fetchAssignments = useCallback(async () => {
+    if (!classId || selectedId == null) {
+      setLoading(false);
       return;
     }
-
-    const attendanceCode = toAttendanceCode(newLog.attendance);
-    const payload = {
-      student_id: selectedId,
-      class_id: classId,
-      comments: newLog.comments ?? newLog.assignments ?? '',
-      behavior: attendanceCode === 0 ? (newLog.behavior ?? 5) : null,
-      date: targetDate,
-      attendance: attendanceCode,
-      ranges: attendanceCode === 0 ? (newLog.ranges ?? []).map(toRangeWritePayload) : [],
-    };
-
     try {
-      await api.post('/create_log/', payload);
-      await fetchLogs();
-      setEditingLogId(null);
-      setViewingHistory(false);
-      Alert.alert('Saved', 'Log created successfully.');
+      const { data } = await api.get('/get_assignments/', {
+        params: { class_id: classId, student_id: selectedId },
+      });
+      // Response is a dict keyed by student id (JSON keys arrive as strings).
+      const list = Array.isArray(data)
+        ? data
+        : data?.[String(selectedId)] ?? data?.[selectedId] ?? [];
+      setAssignments(sortAssignments(list));
     } catch (error) {
-      console.error('Failed to create log', error);
-      Alert.alert('Error', 'Could not create log.');
+      console.error('Failed to load assignments', error);
+      setAssignments([]);
+    } finally {
+      setLoading(false);
+    }
+  }, [classId, selectedId]);
+
+  useEffect(() => {
+    fetchAssignments();
+  }, [fetchAssignments]);
+
+  async function handleCreateAssignment(payload) {
+    setSubmitting(true);
+    try {
+      await api.post('/create_assignment/', {
+        student_id: selectedId,
+        class_id: classId,
+        ...payload,
+      });
+      setShowCreateForm(false);
+      await fetchAssignments();
+      Alert.alert('Created', 'Assignment created successfully.');
+    } catch (error) {
+      console.error('Failed to create assignment', error);
+      Alert.alert('Error', 'Could not create the assignment.');
+    } finally {
+      setSubmitting(false);
     }
   }
 
-  async function handleUpdateLog(logId, updatedFields) {
-    const attendanceCode = toAttendanceCode(updatedFields.attendance);
-    const payload = {
-      log_id: logId,
-      attendance: attendanceCode,
-      behavior: attendanceCode === 0 ? (updatedFields.behavior ?? 5) : null,
-      comments: updatedFields.comments ?? updatedFields.assignments ?? '',
-      ranges: attendanceCode === 0 ? (updatedFields.ranges ?? []).map(toRangeWritePayload) : [],
-    };
-
+  async function handleGradeRange(range, passed) {
+    setGradingRangeId(range.id);
     try {
-      await api.post('/update_log/', payload);
-      await fetchLogs();
-      setEditingLogId(null);
-      setViewingHistory(false);
-      Alert.alert('Saved', 'Log updated successfully.');
-    } catch (error) {
-      console.error('Failed to update log', error);
-      Alert.alert('Error', 'Could not update log.');
-    }
-  }
-
-  async function handleDeleteLog(logId) {
-    try {
-      await api.post('/delete_log/', { log_id: logId });
-      setAllLogs(prev => ({
-        ...prev,
-        [selectedId]: (prev[selectedId] ?? []).filter(l => (l.id ?? l.log_id) !== logId),
-      }));
-      if (editingLogId === logId) {
-        setEditingLogId(null);
+      const { data } = await api.post('/grade_range/', {
+        range_id: range.id,
+        passed,
+      });
+      // The response is the freshly-serialized assignment — swap it in so the
+      // auto-completed state stays in sync.
+      if (data && (data.id != null || data.assignment_id != null)) {
+        setAssignments(prev =>
+          sortAssignments(
+            prev.map(a => ((a.assignment_id ?? a.id) === (data.assignment_id ?? data.id) ? data : a))
+          )
+        );
       }
     } catch (error) {
-      console.error(error);
-      Alert.alert('Error', 'Could not delete log.');
+      console.error('Failed to grade range', error);
+      Alert.alert('Error', 'Could not save the grade.');
+    } finally {
+      setGradingRangeId(null);
     }
+  }
+
+  function handleToggleComplete(assignment) {
+    const assignmentId = assignment.assignment_id ?? assignment.id;
+    const nextCompleted = !assignment.completed;
+    Alert.alert(
+      nextCompleted ? 'Mark complete?' : 'Reopen assignment?',
+      nextCompleted
+        ? 'This will mark the assignment as completed.'
+        : 'This will mark the assignment as not completed.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: nextCompleted ? 'Mark complete' : 'Reopen',
+          onPress: async () => {
+            try {
+              await api.post('/update_assignment/', {
+                assignment_id: assignmentId,
+                completed: nextCompleted,
+              });
+              setAssignments(prev =>
+                sortAssignments(
+                  prev.map(a =>
+                    (a.assignment_id ?? a.id) === assignmentId ? { ...a, completed: nextCompleted } : a
+                  )
+                )
+              );
+            } catch (error) {
+              console.error('Failed to update assignment', error);
+              Alert.alert('Error', 'Could not update the assignment.');
+            }
+          },
+        },
+      ]
+    );
+  }
+
+  function handleDeleteAssignment(assignment) {
+    const assignmentId = assignment.assignment_id ?? assignment.id;
+    Alert.alert(
+      'Delete assignment?',
+      'This cannot be undone.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Delete',
+          style: 'destructive',
+          onPress: async () => {
+            try {
+              await api.post('/delete_assignment/', { assignment_id: assignmentId });
+              setAssignments(prev =>
+                prev.filter(a => (a.assignment_id ?? a.id) !== assignmentId)
+              );
+              if (expandedId === assignmentId) setExpandedId(null);
+            } catch (error) {
+              console.error('Failed to delete assignment', error);
+              Alert.alert('Error', 'Could not delete the assignment.');
+            }
+          },
+        },
+      ]
+    );
   }
 
   return (
@@ -353,7 +481,7 @@ export default function AddLogScreen({ navigation, route }) {
           <Ionicons name="chevron-back" size={24} color={colors.text} />
         </Pressable>
         <View style={styles.topBarCenter}>
-          <Text style={styles.topBarTitle} numberOfLines={1}>Daily Logs</Text>
+          <Text style={styles.topBarTitle} numberOfLines={1}>Assignments</Text>
           <Text style={styles.topBarSub} numberOfLines={1}>{className}</Text>
         </View>
         <View style={styles.headerBadge}>
@@ -367,279 +495,106 @@ export default function AddLogScreen({ navigation, route }) {
         keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}
       >
-        <View>
-          <Text style={styles.h2}>{course?.title ?? course?.name ?? className}</Text>
-        </View>
-
-        {/* ── Log panel header ── */}
-        <View style={styles.sectionHeader}>
-          <View style={{ flex: 1, marginRight: spacing.sm }}>
-            <Text style={styles.h2}>{studentDisplayName}</Text>
-
-            <Text style={styles.subtext}>
-              {showForm
-                ? editingLogId
-                  ? `Editing log from ${editingLog?.date ?? targetDate}`
-                  : isPartialTodayLog
-                    ? 'Attendance marked Present — complete recitation ranges'
-                    : 'No log yet — record now'
-                : "Today's session"}
+        {/* Student header */}
+        <View style={styles.studentHeader}>
+          <View style={styles.studentAvatar}>
+            <Text style={styles.studentInitials}>
+              {studentDisplayName.slice(0, 1).toUpperCase()}
             </Text>
-
-            <View style={styles.inlineButtonRow}>
-              <TouchableOpacity
-                style={styles.inlineRowBtn}
-                onPress={() => setViewingReport(true)}
-              >
-                <MaterialCommunityIcons
-                  name="chart-bar"
-                  size={16}
-                  color={colors.textOnPrimary}
-                  style={{ marginRight: spacing.xs }}
-                />
-                <Text style={styles.inlineRowBtnText}>Generate Report</Text>
-              </TouchableOpacity>
-
-              <TouchableOpacity
-                style={styles.inlineRowBtn}
-                onPress={() => setViewingHistory(true)}
-              >
-                <Ionicons
-                  name="time-outline"
-                  size={16}
-                  color={colors.textOnPrimary}
-                  style={{ marginRight: spacing.xs }}
-                />
-                <Text style={styles.inlineRowBtnText}>View Log History</Text>
-              </TouchableOpacity>
-            </View>
+          </View>
+          <View style={{ flex: 1 }}>
+            <Text style={styles.studentName} numberOfLines={1}>{studentDisplayName}</Text>
+            <Text style={styles.studentClass} numberOfLines={1}>{className}</Text>
           </View>
         </View>
 
-        {/* Status card — explicitly shows Absent / Excused / Present for today */}
-        <TodayLogStatusCard
-          logs={effectiveTodayLogs}
-          todayIsoDate={targetDate}
-          onPressLog={log => setEditingLogId(log.id ?? log.log_id)}
-        />
+        {/* Create assignment button — top of the assignment list */}
+        <TouchableOpacity
+          style={styles.createBtn}
+          onPress={() => setShowCreateForm(true)}
+          accessibilityRole="button"
+          accessibilityLabel="Create a new assignment"
+        >
+          <Ionicons name="add-circle" size={18} color={colors.textOnPrimary} />
+          <Text style={styles.createBtnText}>Create Assignment</Text>
+        </TouchableOpacity>
 
-        {showForm ? (
-          <View style={styles.panelCard}>
-            <AddLogForm
-              key={activeEditLogId ?? `new-${targetDate}`}
-              existingTodayLog={primaryTodayLog}
-              todayLogs={effectiveTodayLogs}
-              todayIsoDate={targetDate}
-              initialData={normalizedInitialData}
-              skipAttendanceStep={isPartialTodayLog || (routeSkipAttendance && !hasTodayLog)}
-              onRequestEditTodayLog={log => setEditingLogId(log.id ?? log.log_id)}
-              onSubmit={fields =>
-                activeEditLogId
-                  ? handleUpdateLog(activeEditLogId, fields)
-                  : handleAddLog(fields)
-              }
-            />
+        {/* Assignment list */}
+        <View style={styles.sectionHeader}>
+          <Text style={styles.h2}>Assignments</Text>
+          <Text style={styles.subtext}>
+            {assignments.length === 0
+              ? 'None yet'
+              : `${assignments.filter(a => !a.completed).length} open · ${assignments.length} total`}
+          </Text>
+        </View>
+
+        {loading ? (
+          <View style={styles.loadingBox}>
+            <ActivityIndicator size="large" color={colors.primary} />
+          </View>
+        ) : assignments.length === 0 ? (
+          <View style={styles.emptyCard}>
+            <Ionicons name="clipboard-outline" size={30} color={colors.textMuted} />
+            <Text style={styles.emptyText}>No assignments yet for this student.</Text>
+            <TouchableOpacity style={styles.emptyCreateBtn} onPress={() => setShowCreateForm(true)}>
+              <Text style={styles.emptyCreateBtnText}>Create the first one</Text>
+            </TouchableOpacity>
           </View>
         ) : (
-          <View>
-            <TouchableOpacity
-              style={[styles.inlineRowBtn, { marginBottom: spacing.lg }]}
-              onPress={() => {
-                const existingId = primaryTodayLog?.id ?? primaryTodayLog?.log_id;
-                if (existingId) setEditingLogId(existingId);
-              }}
-            >
-              <Ionicons
-                name="pencil-outline"
-                size={16}
-                color={colors.textOnPrimary}
-                style={{ marginRight: spacing.xs }}
+          assignments.map(assignment => {
+            const assignmentId = assignment.assignment_id ?? assignment.id;
+            return (
+              <AssignmentCard
+                key={assignmentId}
+                assignment={assignment}
+                todayIso={todayIso}
+                expanded={expandedId === assignmentId}
+                gradingRangeId={gradingRangeId}
+                onToggleExpand={() =>
+                  setExpandedId(prev => (prev === assignmentId ? null : assignmentId))
+                }
+                onGrade={handleGradeRange}
+                onDelete={() => handleDeleteAssignment(assignment)}
+                onToggleComplete={() => handleToggleComplete(assignment)}
               />
-              <Text style={styles.inlineRowBtnText}>Edit Today&apos;s Log</Text>
-            </TouchableOpacity>
-
-            {todaysRanges.length > 0 && (
-              <RangeGroupSection
-                title="Today's Ranges"
-                ranges={todaysRanges}
-                highlighted
-                onEditRange={logId => setEditingLogId(logId)}
-                onDeleteRange={handleDeleteLog}
-              />
-            )}
-
-            {recentRanges.length > 0 && (
-              <RangeGroupSection
-                title="Recent Ranges"
-                ranges={recentRanges}
-                onEditRange={logId => setEditingLogId(logId)}
-                onDeleteRange={handleDeleteLog}
-              />
-            )}
-          </View>
-        )}
-
-        {editingLogId && (
-          <TouchableOpacity
-            style={styles.cancelAddBtn}
-            onPress={() => setEditingLogId(null)}
-          >
-            <Text style={styles.cancelAddBtnText}>Cancel</Text>
-          </TouchableOpacity>
+            );
+          })
         )}
 
         <View style={{ height: spacing.xxl }} />
       </ScrollView>
 
-      {/* Log history modal */}
+      {/* Create assignment modal */}
       <Modal
         animationType="slide"
-        transparent={true}
-        visible={viewingHistory}
-        onRequestClose={() => setViewingHistory(false)}
+        transparent={false}
+        visible={showCreateForm}
+        onRequestClose={() => !submitting && setShowCreateForm(false)}
       >
-        <View style={styles.modalOverlay}>
-          <View style={styles.modalContent}>
-            <View style={styles.modalHeader}>
-              <View>
-                <Text style={styles.modalTitle}>Log History</Text>
-                <Text style={styles.modalSub}>{studentDisplayName}</Text>
-              </View>
-              <TouchableOpacity
-                onPress={() => setViewingHistory(false)}
-                style={styles.closeModalBtn}
-              >
-                <Ionicons name="close" size={24} color={colors.text} />
-              </TouchableOpacity>
+        <SafeAreaView style={styles.modalSafe} edges={['top', 'bottom']}>
+          <View style={styles.modalHeader}>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.modalTitle}>New Assignment</Text>
+              <Text style={styles.modalSub}>{studentDisplayName} · {className}</Text>
             </View>
-
-            <ScrollView
-              showsVerticalScrollIndicator={false}
-              contentContainerStyle={{ paddingBottom: spacing.xl }}
+            <TouchableOpacity
+              onPress={() => !submitting && setShowCreateForm(false)}
+              style={styles.closeModalBtn}
+              hitSlop={8}
+              accessibilityRole="button"
+              accessibilityLabel="Close"
             >
-              {studentLogs.length === 0 ? (
-                <Text style={styles.emptyHistoryText}>No logs found for this student.</Text>
-              ) : (
-                [...studentLogs]
-                  .sort((a, b) => (a.date < b.date ? 1 : -1))
-                  .map(log => {
-                    const logId = log.id ?? log.log_id;
-                    return (
-                      <View key={logId} style={styles.historyCard}>
-                        <View style={styles.historyCardHeader}>
-                          <Text style={styles.historyDate}>{log.date}</Text>
-                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: spacing.sm }}>
-                            {isAbsentLog(log) && (
-                              <View style={[styles.historyBadge, { backgroundColor: colors.dangerBg }]}>
-                                <Text style={[styles.historyBadgeText, { color: colors.danger }]}>
-                                  {(ATTENDANCE_LABELS[log.attendance] ?? 'Absent').toUpperCase()}
-                                </Text>
-                              </View>
-                            )}
-                            <TouchableOpacity
-                              onPress={() => {
-                                setEditingLogId(logId);
-                                setViewingHistory(false);
-                              }}
-                              hitSlop={8}
-                              accessibilityRole="button"
-                              accessibilityLabel="Edit log"
-                              style={styles.editLogBtn}
-                            >
-                              <Ionicons name="pencil-outline" size={18} color={colors.primary} />
-                            </TouchableOpacity>
-                            <TouchableOpacity
-                              onPress={() => handleDeleteLog(logId)}
-                              hitSlop={8}
-                              accessibilityRole="button"
-                              accessibilityLabel="Delete log"
-                              style={styles.deleteLogBtn}
-                            >
-                              <Ionicons name="trash-outline" size={18} color={colors.danger} />
-                            </TouchableOpacity>
-                          </View>
-                        </View>
-
-                        {isPresentLog(log) && (
-                          <View style={styles.historyCardBody}>
-                            {(log.ranges ?? []).map((range, idx) => (
-                              <View
-                                key={idx}
-                                style={{
-                                  flexDirection: 'row',
-                                  justifyContent: 'space-between',
-                                  alignItems: 'center',
-                                  marginBottom: spacing.xs,
-                                }}
-                              >
-                                <Text style={styles.historyMainText} numberOfLines={1}>
-                                  {surahName(range.surah)} · Ayahs {range.ayah_init}–{range.ayah_final}
-                                </Text>
-                                <View style={[
-                                  styles.historyBadge,
-                                  { backgroundColor: range.passed ? colors.successBg : colors.dangerBg },
-                                ]}>
-                                  <Text style={[
-                                    styles.historyBadgeText,
-                                    { color: range.passed ? colors.success : colors.danger },
-                                  ]}>
-                                    {LOG_TYPE_LABELS[range.log_type] ?? range.log_type} · {range.passed ? 'PASS' : 'FAIL'}
-                                  </Text>
-                                </View>
-                              </View>
-                            ))}
-                            <Text style={styles.historySubText}>Behavior: {log.behavior ?? '—'}/5</Text>
-                            {log.comments ? (
-                              <View style={styles.historyNotesBox}>
-                                <Text style={styles.historyNotesText}>{log.comments}</Text>
-                              </View>
-                            ) : null}
-                          </View>
-                        )}
-                      </View>
-                    );
-                  })
-              )}
-            </ScrollView>
+              <Ionicons name="close" size={24} color={colors.text} />
+            </TouchableOpacity>
           </View>
-        </View>
-      </Modal>
-
-      {/* Report Generator Modal */}
-      <Modal
-        animationType="slide"
-        transparent={true}
-        visible={viewingReport}
-        onRequestClose={() => setViewingReport(false)}
-      >
-        <View style={styles.modalOverlay}>
-          <View style={styles.modalContent}>
-            <View style={styles.modalHeader}>
-              <View>
-                <Text style={styles.modalTitle}>Performance Report</Text>
-                <Text style={styles.modalSub}>{studentDisplayName}</Text>
-              </View>
-              <TouchableOpacity
-                onPress={() => setViewingReport(false)}
-                style={styles.closeModalBtn}
-              >
-                <Ionicons name="close" size={24} color={colors.text} />
-              </TouchableOpacity>
-            </View>
-
-            <ScrollView
-              showsVerticalScrollIndicator={false}
-              contentContainerStyle={{ paddingBottom: spacing.xl }}
-            >
-              <ReportGenerator
-                studentId={selectedId}
-                studentName={studentDisplayName}
-                logs={studentLogs}
-                classroomId={classId}
-              />
-            </ScrollView>
-          </View>
-        </View>
+          <CreateAssignmentForm
+            studentName={studentDisplayName}
+            submitting={submitting}
+            onCancel={() => setShowCreateForm(false)}
+            onSubmit={handleCreateAssignment}
+          />
+        </SafeAreaView>
       </Modal>
     </SafeAreaView>
   );
@@ -649,7 +604,7 @@ export default function AddLogScreen({ navigation, route }) {
 // Styles
 // ---------------------------------------------------------------------------
 const styles = StyleSheet.create({
-  safe:   { flex: 1, backgroundColor: colors.background },
+  safe: { flex: 1, backgroundColor: colors.background },
   scroll: { padding: spacing.xl, paddingBottom: 60 },
 
   topBar: {
@@ -662,7 +617,7 @@ const styles = StyleSheet.create({
     borderBottomWidth: 1,
     borderBottomColor: colors.border,
   },
-  backBtn:      { padding: spacing.xs },
+  backBtn: { padding: spacing.xs },
   topBarCenter: { flex: 1 },
   topBarTitle: {
     fontSize: fonts.sizes.subtitle,
@@ -689,240 +644,284 @@ const styles = StyleSheet.create({
     fontSize: fonts.sizes.caption,
   },
 
-  sectionHeader: {
+  studentHeader: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
-    marginBottom: spacing.md,
+    gap: spacing.md,
+    backgroundColor: colors.surface,
+    borderRadius: radii.lg,
+    borderWidth: 1,
+    borderColor: colors.border,
+    padding: spacing.lg,
+    ...shadow,
+  },
+  studentAvatar: {
+    width: 44,
+    height: 44,
+    borderRadius: radii.pill,
+    backgroundColor: colors.primaryLight,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  studentInitials: {
+    fontSize: fonts.sizes.subtitle,
+    fontWeight: '800',
+    color: colors.primaryDark,
+  },
+  studentName: {
+    fontSize: fonts.sizes.title,
+    fontWeight: '800',
+    color: colors.text,
+  },
+  studentClass: {
+    fontSize: fonts.sizes.caption,
+    color: colors.textMuted,
+    marginTop: 1,
+  },
+
+  createBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: spacing.sm,
+    backgroundColor: colors.primary,
+    borderRadius: radii.md,
+    paddingVertical: spacing.md,
     marginTop: spacing.lg,
   },
-  h2:      { fontSize: fonts.sizes.title, fontWeight: '800', color: colors.text },
-  subtext: { fontSize: fonts.sizes.body,  color: colors.textMuted, marginTop: spacing.xs },
+  createBtnText: {
+    color: colors.textOnPrimary,
+    fontSize: fonts.sizes.body,
+    fontWeight: '700',
+  },
 
-  rosterCard: {
+  sectionHeader: {
+    flexDirection: 'row',
+    alignItems: 'baseline',
+    justifyContent: 'space-between',
+    marginTop: spacing.xl,
+    marginBottom: spacing.md,
+  },
+  h2: { fontSize: fonts.sizes.title, fontWeight: '800', color: colors.text },
+  subtext: { fontSize: fonts.sizes.caption, color: colors.textMuted },
+
+  loadingBox: { paddingVertical: spacing.xxl, alignItems: 'center' },
+
+  emptyCard: {
+    alignItems: 'center',
+    gap: spacing.sm,
     backgroundColor: colors.surface,
     borderRadius: radii.lg,
     borderWidth: 1,
     borderColor: colors.border,
-    overflow: 'hidden',
-    ...shadow,
+    borderStyle: 'dashed',
+    paddingVertical: spacing.xxl,
+    paddingHorizontal: spacing.xl,
   },
-  chip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.md,
-    paddingVertical: spacing.md,
-    paddingHorizontal: spacing.lg,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: colors.border,
-  },
-  chipSelected: {
-    backgroundColor: colors.primaryLight,
-  },
-  chipAvatar: {
-    width: 36,
-    height: 36,
-    borderRadius: radii.pill,
-    backgroundColor: colors.border,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  chipAvatarSelected: {
-    backgroundColor: colors.primary,
-  },
-  chipInitials: {
-    fontSize: fonts.sizes.caption,
-    fontWeight: '800',
-    color: colors.textMuted,
-  },
-  chipInitialsSelected: {
-    color: colors.textOnPrimary,
-  },
-  chipName: {
-    flex: 1,
+  emptyText: {
     fontSize: fonts.sizes.body,
-    fontWeight: '600',
-    color: colors.text,
+    color: colors.textMuted,
+    textAlign: 'center',
   },
-  chipNameSelected: {
+  emptyCreateBtn: {
+    marginTop: spacing.sm,
+    backgroundColor: colors.primaryLight,
+    borderRadius: radii.pill,
+    paddingHorizontal: spacing.lg,
+    paddingVertical: spacing.sm,
+  },
+  emptyCreateBtnText: {
     color: colors.primaryDark,
     fontWeight: '700',
-  },
-  statusDot: {
-    width: 10,
-    height: 10,
-    borderRadius: radii.pill,
-  },
-
-  legend:     { flexDirection: 'row', gap: spacing.md },
-  legendItem: { flexDirection: 'row', alignItems: 'center', gap: spacing.xs },
-  legendDot:  { width: 8, height: 8, borderRadius: radii.pill },
-  legendText: { fontSize: fonts.sizes.caption, color: colors.textMuted },
-
-  inlineButtonRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.md,
-    marginTop: spacing.md,
-    width: '100%',
-  },
-  inlineRowBtn: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    backgroundColor: colors.primary,
-    paddingVertical: spacing.md,
-    paddingHorizontal: spacing.sm,
-    borderRadius: radii.md,
-    ...shadow,
-  },
-  inlineRowBtnText: {
     fontSize: fonts.sizes.caption,
-    fontWeight: '700',
-    color: colors.textOnPrimary,
   },
 
-  panelCard: {
+  assignmentCard: {
     backgroundColor: colors.surface,
     borderRadius: radii.lg,
     borderWidth: 1,
     borderColor: colors.border,
-    padding: spacing.lg,
-    ...shadow,
-  },
-
-  loggedBadge: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xs,
-    backgroundColor: colors.successBg,
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.xs,
-    borderRadius: radii.pill,
-  },
-  loggedBadgeText: {
-    fontSize: fonts.sizes.caption,
-    fontWeight: '700',
-    color: colors.success,
-  },
-
-  loggedBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xs,
-    backgroundColor: colors.successBg,
-    borderRadius: radii.md,
-    padding: spacing.md,
     marginBottom: spacing.md,
-  },
-  loggedBannerText: {
-    fontSize: fonts.sizes.body,
-    fontWeight: '600',
-    color: colors.success,
-  },
-  detailCard: {
-    borderRadius: radii.md,
-    borderWidth: 1,
-    borderColor: colors.border,
     overflow: 'hidden',
-    marginBottom: spacing.md,
+    ...shadow,
   },
-  detailRow: {
-    paddingVertical: spacing.md,
-    paddingHorizontal: spacing.lg,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: colors.border,
+  assignmentCardOverdue: { borderColor: colors.danger },
+
+  assignmentHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    padding: spacing.lg,
+    gap: spacing.sm,
   },
-  detailLabel: {
+  assignmentHeaderText: { flex: 1 },
+  assignmentTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    flexWrap: 'wrap',
+  },
+  assignmentTitle: {
+    fontSize: fonts.sizes.body,
+    fontWeight: '800',
+    color: colors.text,
+    flexShrink: 1,
+  },
+  assignmentMeta: {
+    fontSize: fonts.sizes.caption,
+    color: colors.textMuted,
+    marginTop: 3,
+  },
+  assignmentSubMeta: {
+    fontSize: fonts.sizes.caption,
+    color: colors.textMuted,
+    marginTop: 1,
+  },
+  assignmentHeaderActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+  },
+  iconBtn: { padding: spacing.xs },
+
+  statusBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    borderRadius: radii.pill,
+    paddingHorizontal: spacing.sm + 2,
+    paddingVertical: 2,
+  },
+  statusBadgeDone: { backgroundColor: colors.successBg },
+  statusBadgeOverdue: { backgroundColor: colors.dangerBg },
+  statusBadgeOpen: { backgroundColor: colors.warningBg },
+  statusBadgeText: {
+    fontSize: 11,
+    fontWeight: '800',
+  },
+
+  assignmentDetail: {
+    borderTopWidth: 1,
+    borderTopColor: colors.border,
+    padding: spacing.lg,
+  },
+  detailDates: {
+    flexDirection: 'row',
+    gap: spacing.lg,
+    marginBottom: spacing.lg,
+  },
+  detailDateItem: { flex: 1 },
+  detailDateLabel: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: colors.textMuted,
+    textTransform: 'uppercase',
+    letterSpacing: 0.4,
+  },
+  detailDateValue: {
+    fontSize: fonts.sizes.body,
+    fontWeight: '700',
+    color: colors.text,
+    marginTop: 2,
+  },
+
+  gradingRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    marginBottom: spacing.sm,
+  },
+  gradingText: {
+    fontSize: fonts.sizes.caption,
+    color: colors.textMuted,
+  },
+
+  rangesHeading: {
     fontSize: fonts.sizes.caption,
     fontWeight: '700',
+    color: colors.textMuted,
     textTransform: 'uppercase',
-    letterSpacing: 0.6,
-    color: colors.textMuted,
-    marginBottom: spacing.xs,
+    letterSpacing: 0.4,
+    marginBottom: spacing.sm,
   },
-  detailValue: {
-    fontSize: fonts.sizes.subtitle,
-    color: colors.text,
-    fontWeight: '500',
-  },
-  assignmentBox: {
-    backgroundColor: colors.background,
-    borderRadius: radii.sm,
-    padding: spacing.sm,
-    marginTop: spacing.xs,
-  },
-  assignmentText: {
+  emptyRangesText: {
     fontSize: fonts.sizes.body,
-    color: colors.text,
-    lineHeight: 20,
+    color: colors.textMuted,
+    marginBottom: spacing.md,
   },
-  editBtn: {
+
+  rangeRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'center',
-    backgroundColor: colors.primary,
-    padding: spacing.lg,
-    borderRadius: radii.lg,
+    gap: spacing.sm,
+    paddingVertical: spacing.sm + 2,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: colors.border,
   },
-  viewHistoryBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    backgroundColor: colors.primary,
-    padding: spacing.lg,
-    borderRadius: radii.lg,
-    marginTop: spacing.sm,
-  },
-  viewHistoryBtnText: {
-    color: colors.textOnPrimary,
-    fontSize: fonts.sizes.body,
-    fontWeight: '700',
-  },
-  editBtnText: {
-    color: colors.textOnPrimary,
-    fontSize: fonts.sizes.body,
-    fontWeight: '700',
-  },
-  cancelAddBtn: {
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingVertical: spacing.md,
-    marginTop: spacing.sm,
-  },
-  cancelAddBtnText: {
-    color: colors.textMuted,
+  rangeRowInfo: { flex: 1, minWidth: 0 },
+  rangeRowText: {
     fontSize: fonts.sizes.body,
     fontWeight: '600',
+    color: colors.text,
   },
-  deleteLogBtn: {
-    padding: spacing.xs,
+  rangeRowMeta: {
+    fontSize: fonts.sizes.caption,
+    color: colors.textMuted,
+    marginTop: 1,
   },
-  editLogBtn: {
-    padding: spacing.xs,
+  rangeStateBadge: {
+    borderRadius: radii.pill,
+    paddingHorizontal: spacing.sm + 2,
+    paddingVertical: 2,
   },
-  modalOverlay: {
-    flex: 1,
-    backgroundColor: 'rgba(0, 0, 0, 0.5)',
-    justifyContent: 'flex-end',
+  rangeStateText: {
+    fontSize: 10,
+    fontWeight: '800',
   },
-  modalContent: {
+  rangeGradeButtons: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+  },
+  gradeBtn: {
+    width: 30,
+    height: 30,
+    borderRadius: radii.pill,
+    borderWidth: 1,
+    borderColor: colors.inputBorder,
+    alignItems: 'center',
+    justifyContent: 'center',
     backgroundColor: colors.surface,
-    borderTopLeftRadius: radii.lg,
-    borderTopRightRadius: radii.lg,
-    height: '80%',
-    paddingHorizontal: spacing.lg,
-    paddingTop: spacing.lg,
   },
+  gradeBtnPass: { borderColor: colors.success },
+  gradeBtnFail: { borderColor: colors.danger },
+  gradeBtnPassActive: { backgroundColor: colors.success },
+  gradeBtnFailActive: { backgroundColor: colors.danger },
+
+  completeToggleBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    marginTop: spacing.md,
+    alignSelf: 'flex-start',
+    paddingVertical: spacing.xs,
+    paddingHorizontal: spacing.sm,
+    borderRadius: radii.sm,
+  },
+  completeToggleText: {
+    fontSize: fonts.sizes.caption,
+    fontWeight: '700',
+    color: colors.primaryDark,
+  },
+
+  modalSafe: { flex: 1, backgroundColor: colors.background },
   modalHeader: {
     flexDirection: 'row',
-    justifyContent: 'space-between',
     alignItems: 'center',
+    paddingHorizontal: spacing.xl,
+    paddingVertical: spacing.lg,
+    backgroundColor: colors.surface,
     borderBottomWidth: 1,
     borderBottomColor: colors.border,
-    paddingBottom: spacing.md,
-    marginBottom: spacing.md,
   },
   modalTitle: {
     fontSize: fonts.sizes.title,
@@ -930,144 +929,9 @@ const styles = StyleSheet.create({
     color: colors.text,
   },
   modalSub: {
-    fontSize: fonts.sizes.body,
-    color: colors.textMuted,
-  },
-  closeModalBtn: {
-    padding: spacing.xs,
-  },
-  emptyHistoryText: {
-    textAlign: 'center',
-    color: colors.textMuted,
-    fontSize: fonts.sizes.body,
-    marginTop: spacing.xl,
-  },
-  historyCard: {
-    backgroundColor: colors.background,
-    borderRadius: radii.md,
-    padding: spacing.md,
-    marginBottom: spacing.md,
-    borderWidth: 1,
-    borderColor: colors.border,
-  },
-  historyCardHeader: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginBottom: spacing.sm,
-  },
-  historyDate: {
-    fontSize: fonts.sizes.body,
-    fontWeight: '700',
-    color: colors.text,
-  },
-  historyBadge: {
-    paddingHorizontal: spacing.sm,
-    paddingVertical: 2,
-    borderRadius: radii.sm,
-  },
-  historyBadgeText: {
-    fontSize: fonts.sizes.caption,
-    fontWeight: '700',
-  },
-  historyCardBody: {
-    marginTop: spacing.xs,
-  },
-  historyMainText: {
-    fontSize: fonts.sizes.body,
-    fontWeight: '600',
-    color: colors.text,
-    flex: 1,
-    marginRight: spacing.sm,
-  },
-  historySubText: {
     fontSize: fonts.sizes.caption,
     color: colors.textMuted,
-    marginTop: 2,
+    marginTop: 1,
   },
-  historyNotesBox: {
-    backgroundColor: colors.surface,
-    borderRadius: radii.sm,
-    padding: spacing.sm,
-    marginTop: spacing.sm,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: colors.border,
-  },
-  historyNotesText: {
-    fontSize: fonts.sizes.caption,
-    color: colors.text,
-    lineHeight: 16,
-  },
-
-  rangesSection: {
-    backgroundColor: colors.surface,
-    borderRadius: radii.lg,
-    borderWidth: 1,
-    borderColor: colors.border,
-    padding: spacing.md,
-    marginBottom: spacing.lg,
-    ...shadow,
-  },
-  rangesSectionHighlighted: {
-    backgroundColor: colors.primaryLight,
-    borderColor: colors.primary,
-  },
-  rangesSectionTitle: {
-    fontSize: fonts.sizes.subtitle,
-    fontWeight: '800',
-    color: colors.text,
-    marginBottom: spacing.sm,
-  },
-  rangesSectionTitleHighlighted: {
-    color: colors.primaryDark,
-  },
-  rangeTypeGroup: {
-    backgroundColor: colors.surface,
-    borderRadius: radii.md,
-    borderWidth: 1,
-    borderColor: colors.border,
-    overflow: 'hidden',
-    marginBottom: spacing.sm,
-  },
-  rangeTypeLabel: {
-    fontSize: fonts.sizes.body,
-    fontWeight: '700',
-    color: colors.text,
-    paddingHorizontal: spacing.md,
-    paddingTop: spacing.sm,
-    paddingBottom: spacing.xs,
-  },
-  rangeItemRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.sm,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: colors.border,
-  },
-  rangeItemText: {
-    fontSize: fonts.sizes.body,
-    fontWeight: '600',
-    color: colors.text,
-    flex: 1,
-    marginRight: spacing.sm,
-  },
-  rangeItemActions: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.sm,
-  },
-  rangeBadge: {
-    paddingHorizontal: spacing.sm,
-    paddingVertical: 2,
-    borderRadius: radii.sm,
-  },
-  rangeBadgeText: {
-    fontSize: fonts.sizes.caption,
-    fontWeight: '700',
-  },
-  rangeItemIconBtn: {
-    padding: spacing.xs,
-  },
+  closeModalBtn: { padding: spacing.xs },
 });

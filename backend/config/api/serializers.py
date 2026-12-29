@@ -148,57 +148,36 @@ class LogAttendanceSerializer(serializers.Serializer):
     date         = serializers.DateField(default=datetime.date.today)
 
     def to_representation(self, instance):
-        # The saved Attendance_Log model has different field names (`present`
-        # instead of `attendance`), so build the response from its actual fields.
         return {
             "attendance_log_id": instance.attendance_log_id,
             "student_id": instance.student_id,
             "classroom_id": instance.classroom_id,
-            "present": instance.present,
+            "attendance": instance.status,
             "date": instance.date,
         }
 
     def create(self, validated_data):
-        teacher = self.context["request"].user
         student = User.objects.get(id=validated_data["student_id"])
         classroom = Class.objects.get(class_id=validated_data["classroom_id"])
-        present = validated_data["attendance"] == "Present"
+        status = validated_data["attendance"]
         log_date = validated_data["date"]
 
-        attendance_log = Attendance_Log.objects.create(
+        # One record per student/class/day: re-logging the same day updates the
+        # existing record instead of creating a duplicate.
+        attendance_log, _created = Attendance_Log.objects.update_or_create(
             student=student,
             classroom=classroom,
-            present=present,
             date=log_date,
+            defaults={"status": status},
         )
-
-        # If the student was present yesterday but no behavior log was recorded,
-        # auto-create one with a perfect score — assume good behavior if teacher
-        # didn't flag anything.
-        yesterday = log_date - datetime.timedelta(days=1)
-        was_present_yesterday = Attendance_Log.objects.filter(
-            student=student, date=yesterday, present=True
-        ).exists()
-        if was_present_yesterday:
-            behavior_logged = Behavior_Log.objects.filter(
-                student=student, date=yesterday
-            ).exists()
-            if not behavior_logged:
-                Behavior_Log.objects.create(
-                    student=student,
-                    logged_by=teacher,
-                    score=5,
-                    comments="",
-                    date=yesterday,
-                )
 
         return attendance_log
 
 
 class QuranRangeSerializer(serializers.Serializer):
     input_type = serializers.ChoiceField(choices=["ayah", "page"])
-    passed = serializers.BooleanField(required=False)
-    log_type = serializers.IntegerField(required=False)  # 0 - Reading, 1 - Memorization, 2 - Review
+    passed = serializers.BooleanField(required=False, allow_null=True)
+    log_type = serializers.IntegerField(required=False, allow_null=True)  # 0 - Reading, 1 - Memorization, 2 - Review
 
     # Ayah input — required only when input_type == "ayah" (enforced in validate())
     surah = serializers.IntegerField(required=False)
@@ -242,14 +221,14 @@ class QuranRangeSerializer(serializers.Serializer):
 
         return data
 
-def _create_ranges_for_log(log, ranges_data):
+def _create_ranges_for_assignment(assignment, ranges_data):
     for range_data in ranges_data:
         passed = range_data.get("passed", None)
         log_type = range_data.get("log_type", None)
 
         if range_data["input_type"] == "ayah":
             QuranRange.objects.create(
-                log=log,
+                assignment=assignment,
                 passed=passed,
                 log_type=log_type,
                 surah=range_data["surah"],
@@ -263,7 +242,7 @@ def _create_ranges_for_log(log, ranges_data):
             )
             for resolved in resolved_ranges:
                 QuranRange.objects.create(
-                    log=log,
+                    assignment=assignment,
                     passed=passed,
                     log_type=log_type,
                     surah=resolved["surah"],
@@ -272,40 +251,56 @@ def _create_ranges_for_log(log, ranges_data):
                 )
 
 
-class CreateLogSerializer(serializers.Serializer):
+class CreateAssignmentSerializer(serializers.Serializer):
     student_id = serializers.IntegerField()
     class_id = serializers.IntegerField()
-    behavior = serializers.IntegerField(min_value=1, max_value=5, required=False, allow_null=True)
-    attendance = serializers.IntegerField(min_value=0, max_value=2, default=0)
-    comments = serializers.CharField(required=False, allow_blank=True, default="")
-    date = serializers.DateField(default=timezone.localdate)
+    # Identifies the kind of assignment (e.g. "QuranRange" means QuranRange
+    # rows may be attached). Defaults to "QuranRange" since that is the only
+    # detail type that exists so far.
+    assignment_type = serializers.CharField(default="QuranRange")
+    date_assigned = serializers.DateField(default=timezone.localdate)
+    date_due = serializers.DateField(required=False)
+    completed = serializers.BooleanField(default=False)
+    score = serializers.IntegerField(required=False, allow_null=True, min_value=0, max_value=100)
+    weight = serializers.IntegerField(required=False, min_value=0, default=1)
     ranges = QuranRangeSerializer(many=True, required=False, default=list)
+
+    def validate(self, data):
+        if data.get("ranges") and data.get("assignment_type", "QuranRange") != "QuranRange":
+            raise serializers.ValidationError(
+                {"ranges": "Ranges can only be attached to a 'QuranRange' assignment."}
+            )
+
+        date_assigned = data.get("date_assigned")
+        date_due = data.get("date_due")
+        if date_due is not None and date_assigned is not None and date_due < date_assigned:
+            raise serializers.ValidationError(
+                {"date_due": "Due date must be on or after the assigned date."}
+            )
+
+        return data
 
     def create(self, validated_data):
         ranges_data = validated_data.pop("ranges", [])
         student = get_object_or_404(User, id=validated_data["student_id"])
         classroom = get_object_or_404(Class, class_id=validated_data["class_id"])
-        log_date = validated_data["date"]
+        date_assigned = validated_data["date_assigned"]
 
         with transaction.atomic():
-            # Replace any existing log for (student, logged_by, date) on collision.
-            Log.objects.filter(
+            assignment = Assignment.objects.create(
                 student=student,
-                logged_by=classroom,
-                date=log_date,
-            ).delete()
-
-            log = Log.objects.create(
-                student=student,
-                logged_by=classroom,
-                comments=validated_data.get("comments", ""),
-                date=log_date,
-                behavior=validated_data.get("behavior", None),
-                attendance=validated_data.get("attendance", 0),
+                classroom=classroom,
+                assignment_type=validated_data.get("assignment_type", "QuranRange"),
+                date_assigned=date_assigned,
+                date_due=validated_data.get("date_due", date_assigned),
+                completed=validated_data.get("completed", False),
+                score=validated_data.get("score"),
+                weight=validated_data.get("weight", 1),
             )
-            _create_ranges_for_log(log, ranges_data)
+            if ranges_data:
+                _create_ranges_for_assignment(assignment, ranges_data)
 
-        return log
+        return assignment
     
       
 # ── Student ──────────────────────────────────────────────────────────────────

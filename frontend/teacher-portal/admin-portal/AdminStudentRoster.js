@@ -309,13 +309,10 @@ export default function AdminStudentRoster({ route, navigation }) {
         { label: 'Class ID', value: formatMetric(classStats.class_id ?? classId) },
         { label: 'Total Students', value: formatMetric(classStats.student_count) },
         { label: 'Active Students', value: formatMetric(classStats.active_student_count) },
-        {
-          label: 'Avg Unexcused Absence',
-          value: formatMetric(classStats.avg_unexcused_absence_pct, '%'),
-        },
+        { label: 'Avg Attendance', value: formatMetric(classStats.avg_attendance_pct, '%') },
+        { label: 'Avg Assignment Score', value: formatMetric(classStats.avg_score) },
         { label: 'Avg Memorized Pages', value: formatMetric(classStats.avg_memorized_pages) },
         { label: 'Avg Reviewed Pages', value: formatMetric(classStats.avg_reviewed_pages) },
-        { label: 'Avg Behavior', value: formatMetric(classStats.avg_behavior) },
       ]
     : [];
 

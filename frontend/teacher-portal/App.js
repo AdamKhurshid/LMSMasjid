@@ -33,6 +33,12 @@ import AddUser from './admin-portal/AddUser';
 import BulkLoader from './admin-portal/BulkLoader';
 import BulkAddUsers from './admin-portal/BulkAddUsers';
 
+/* Parent Portal Screens */
+import ParentDashboard from './parent-portal/ParentDashboard';
+import ParentAssignments from './parent-portal/ParentAssignments';
+import ParentMemorizationTimeline from './parent-portal/ParentMemorizationTimeline';
+import ParentNotificationSettings from './parent-portal/ParentNotificationSettings';
+
 const Stack = createNativeStackNavigator();
 
 /* ---------------- AUTH STACK ---------------- */
@@ -71,6 +77,8 @@ function AppStack({ user, userError, onRetryUser }) {
     initialRouteName = 'Dashboard';
   } else if (user.role_id === 1) {
     initialRouteName = 'AdminDashboard';
+  } else if (user.role_id === 3) {
+    initialRouteName = 'ParentDashboard';
   }
 
   if (!initialRouteName) {
@@ -104,6 +112,12 @@ function AppStack({ user, userError, onRetryUser }) {
       <Stack.Screen name="AddUser" component={AddUser} />
       <Stack.Screen name="BulkLoader" component={BulkLoader} />
       <Stack.Screen name="BulkAddUsers" component={BulkAddUsers} />
+
+      {/* Parent Portal Screens */}
+      <Stack.Screen name="ParentDashboard" component={ParentDashboard} />
+      <Stack.Screen name="ParentAssignments" component={ParentAssignments} />
+      <Stack.Screen name="ParentMemorizationTimeline" component={ParentMemorizationTimeline} />
+      <Stack.Screen name="ParentNotificationSettings" component={ParentNotificationSettings} />
     </Stack.Navigator>
   );
 }

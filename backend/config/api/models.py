@@ -46,26 +46,42 @@ class Class(models.Model):
     #start_time = models.TimeField()
     #end_time = models.TimeField()
 
-class Log(models.Model):
-    log_id = models.BigAutoField(primary_key=True)
-    student = models.ForeignKey(User, on_delete=models.CASCADE, related_name="reading_log")
-    logged_by = models.ForeignKey(Class, on_delete=models.CASCADE, related_name="student_reading_log")
-    
-    comments = models.CharField(max_length=1000, null= True, blank= True)
-    date = models.DateField()
-    behavior = models.IntegerField(default = 5,null=True, blank=True) 
-    attendance = models.IntegerField(default = 0) #0 - Present   1-Absent    2- Excused Absence
+class Assignment(models.Model):
+    assignment_id = models.BigAutoField(primary_key=True)
+    student = models.ForeignKey(User, on_delete=models.CASCADE, related_name="assignments")
+    classroom = models.ForeignKey(Class, on_delete=models.CASCADE, related_name="assignments")
+
+    assignment_type = models.CharField(max_length=100) # e.g. "QuranRange" — identifies which detail model (if any) belongs to this assignment
+    date_assigned = models.DateField()
+    date_due = models.DateField()
+    completed = models.BooleanField(default = False) # True - Completed   False - Not completed
+    score = models.IntegerField(null=True, blank=True) # 0 - 100
+    weight = models.IntegerField(default = 1) # Weighting factor (not used in calculations yet)
 
 
 class QuranRange(models.Model):
-    log = models.ForeignKey(Log, related_name="ranges", on_delete=models.CASCADE)
+    assignment = models.ForeignKey(Assignment, related_name="quran_ranges", on_delete=models.CASCADE)
 
     passed = models.BooleanField(null=True, blank=True)
-    log_type = models.IntegerField(null=True, blank=True) # 0 - "Reading Log"   1 - "Memorization Log"   2 - "Review Log"
+    log_type = models.IntegerField(null=True, blank=True) # 0 - "Reading"   1 - "Memorization"   2 - "Review"
     surah = models.PositiveSmallIntegerField()
     ayah_init = models.PositiveSmallIntegerField()
     ayah_final = models.PositiveSmallIntegerField()
-    
+
+
+class Attendance_Log(models.Model):
+    ATTENDANCE_CHOICES = [
+        ("Present", "Present"),
+        ("Absent", "Absent"),
+        ("Excused Absence", "Excused Absence"),
+    ]
+
+    attendance_log_id = models.BigAutoField(primary_key=True)
+    student = models.ForeignKey(User, on_delete=models.CASCADE, related_name="attendance_logs")
+    classroom = models.ForeignKey(Class, on_delete=models.CASCADE, related_name="attendance_logs")
+
+    status = models.CharField(max_length=20, choices=ATTENDANCE_CHOICES, default="Present")
+    date = models.DateField()
 
 
 class Report_Card(models.Model):
