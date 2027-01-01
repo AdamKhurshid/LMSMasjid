@@ -1,10 +1,19 @@
+import datetime
+
 from django.shortcuts import render
+from django.utils import timezone
 from rest_framework.response import Response
 from rest_framework.decorators import api_view
 from django.contrib.auth import get_user_model
 from .serializers import *
-from .serializers import _create_ranges_for_assignment
+from .serializers import _create_ranges_for_assignment, _create_ranges_for_log
 from .models import *
+from .attendance import (
+    attendance_status,
+    normalize_attendance,
+    synchronize_attendance,
+    unified_attendance_records,
+)
 from rest_framework import generics
 from rest_framework.views import APIView
 from rest_framework.permissions import IsAuthenticated
@@ -15,7 +24,7 @@ from rest_framework.exceptions import ValidationError
 from django.http import HttpResponse
 from django.utils.dateparse import parse_date, parse_datetime
 from .reportDocx import DOCX_CONTENT_TYPE, build_trimester_report, build_custom_range_report
-from .resolvePages import resolvePages
+from .resolvePages import SURAHS, resolvePages
 from django.db import transaction
 from rest_framework import status as http_status
 User = get_user_model()
@@ -85,6 +94,186 @@ class StudentListView(APIView):
         return Response(serializer.data)
 
 
+def _require_log_class(classroom):
+    if not classroom.is_log_based:
+        raise ValidationError({"class_id": "Logs are not enabled for this class."})
+
+
+def _require_assignment_class(classroom):
+    if not classroom.is_assignment_based:
+        raise ValidationError(
+            {"class_id": "Assignments are not enabled for this class."}
+        )
+
+
+class CreateLogView(generics.CreateAPIView):
+    serializer_class = CreateLogSerializer
+
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        log = serializer.save()
+        return Response({"id": log.log_id}, status=status.HTTP_201_CREATED)
+
+
+class ClassLogsView(generics.GenericAPIView):
+    """GET /class_logs/<class_id>/?date=YYYY-MM-DD (defaults to today)."""
+
+    def get(self, request, class_id, *args, **kwargs):
+        classroom = get_object_or_404(Class, class_id=class_id)
+        _require_log_class(classroom)
+        date_str = request.query_params.get("date")
+        try:
+            target_date = (
+                datetime.date.fromisoformat(date_str) if date_str else timezone.localdate()
+            )
+        except ValueError:
+            return Response(
+                {"error": "date must be in YYYY-MM-DD format"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        logs = (
+            Log.objects.filter(logged_by=classroom, date=target_date)
+            .prefetch_related("ranges")
+            .order_by("student_id", "-log_id")
+        )
+        attendance_by_student = {
+            record["student_id"]: record
+            for record in unified_attendance_records(
+                classroom_id=classroom.class_id, date=target_date
+            )
+        }
+        payload = [
+            {
+                "id": log.log_id,
+                "log_id": log.log_id,
+                "student_id": log.student_id,
+                "class_id": log.logged_by_id,
+                "date": log.date.isoformat(),
+                "attendance": attendance_by_student.get(log.student_id, {}).get(
+                    "attendance_code", log.attendance
+                ),
+                "behavior": log.behavior,
+                "comments": log.comments or "",
+                "ranges": [_serialize_range(r) for r in log.ranges.all()],
+            }
+            for log in logs
+        ]
+        return Response(payload, status=status.HTTP_200_OK)
+
+
+class UpdateLogView(generics.GenericAPIView):
+    def post(self, request, *args, **kwargs):
+        instance = get_object_or_404(Log, log_id=request.data.get("log_id"))
+        _require_log_class(instance.logged_by)
+
+        attendance_code = None
+        if "attendance" in request.data and request.data["attendance"] is not None:
+            try:
+                attendance_code = normalize_attendance(request.data["attendance"])
+            except ValueError:
+                raise ValidationError({"attendance": "Invalid attendance value."})
+            instance.attendance = attendance_code
+        if "behavior" in request.data:
+            instance.behavior = request.data.get("behavior")
+        if "comments" in request.data:
+            instance.comments = request.data.get("comments") or ""
+
+        ranges_data = request.data.get("ranges")
+        with transaction.atomic():
+            instance.save()
+            if ranges_data is not None:
+                range_serializer = QuranRangeSerializer(data=ranges_data, many=True)
+                range_serializer.is_valid(raise_exception=True)
+                QuranRange.objects.filter(log=instance).delete()
+                _create_ranges_for_log(instance, range_serializer.validated_data)
+            if attendance_code is not None:
+                synchronize_attendance(
+                    student=instance.student,
+                    classroom=instance.logged_by,
+                    date=instance.date,
+                    attendance=attendance_code,
+                )
+
+        return Response({"id": instance.log_id}, status=status.HTTP_200_OK)
+
+
+class DeleteLogView(generics.GenericAPIView):
+    """Delete a daily log without deleting shared attendance.
+
+    ``Attendance_Log`` is the canonical attendance representation and may have
+    been written independently through Quick Attendance.  Deleting a log removes
+    that log and its ranges only; it must not discard a separate attendance
+    write.  Reads can still fall back to another surviving log when no canonical
+    attendance row exists.
+    """
+
+    def post(self, request, *args, **kwargs):
+        instance = get_object_or_404(Log, log_id=request.data.get("log_id"))
+        _require_log_class(instance.logged_by)
+        log_id = instance.log_id
+        instance.delete()
+        return Response({"id": log_id}, status=status.HTTP_200_OK)
+
+
+class GetLogsView(generics.GenericAPIView):
+    """GET /get_logs/?class_id=<id>[&date=YYYY-MM-DD], grouped by student."""
+
+    def get(self, request, *args, **kwargs):
+        class_id = request.query_params.get("class_id")
+        if not class_id:
+            return Response({"error": "class_id is required"}, status=status.HTTP_400_BAD_REQUEST)
+        classroom = get_object_or_404(Class, class_id=class_id)
+        _require_log_class(classroom)
+
+        date_str = request.query_params.get("date")
+        logs_qs = Log.objects.filter(logged_by=classroom).select_related("student")
+        if date_str:
+            try:
+                logs_qs = logs_qs.filter(date=datetime.date.fromisoformat(date_str))
+            except ValueError:
+                return Response(
+                    {"error": "date must be in YYYY-MM-DD format"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        logs = list(logs_qs)
+        attendance_by_key = {
+            (record["student_id"], record["date"]): record
+            for record in unified_attendance_records(classroom_id=classroom.class_id)
+        }
+        ranges = QuranRange.objects.filter(log__in=logs).select_related("log")
+        sorted_ranges = {log.log_id: [] for log in logs}
+        for range_obj in ranges:
+            sorted_ranges[range_obj.log_id].append(_serialize_range(range_obj))
+
+        result = {}
+        for log in logs:
+            attendance_code = attendance_by_key.get(
+                (log.student_id, log.date), {}
+            ).get("attendance_code", log.attendance)
+            payload = {
+                "id": log.log_id,
+                "log_id": log.log_id,
+                "date": log.date.isoformat(),
+                "attendance": attendance_code,
+                "behavior": log.behavior,
+                "comments": log.comments or "",
+                "ranges": sorted_ranges.get(log.log_id, []),
+            }
+            if attendance_code != 0:
+                payload = {
+                    "id": log.log_id,
+                    "log_id": log.log_id,
+                    "date": log.date.isoformat(),
+                    "attendance": attendance_code,
+                }
+            result.setdefault(log.student_id, []).append(payload)
+
+        return Response(result, status=status.HTTP_200_OK)
+
+
 class CreateAssignmentView(generics.CreateAPIView):
     serializer_class = CreateAssignmentSerializer
 
@@ -106,6 +295,7 @@ class UpdateAssignmentView(generics.GenericAPIView):
         assignment = get_object_or_404(
             Assignment, assignment_id=request.data.get("assignment_id")
         )
+        _require_assignment_class(assignment.classroom)
 
         for field in ("date_assigned", "date_due"):
             value = request.data.get(field)
@@ -182,6 +372,9 @@ class GradeRangeView(generics.GenericAPIView):
 
     def post(self, request, *args, **kwargs):
         quran_range = get_object_or_404(QuranRange, id=request.data.get("range_id"))
+        if quran_range.assignment is None:
+            raise ValidationError({"range_id": "This range belongs to a log, not an assignment."})
+        _require_assignment_class(quran_range.assignment.classroom)
 
         if "passed" not in request.data:
             raise ValidationError({"passed": "This field is required."})
@@ -214,6 +407,7 @@ class DeleteAssignmentView(generics.GenericAPIView):
         assignment = get_object_or_404(
             Assignment, assignment_id=request.data.get("assignment_id")
         )
+        _require_assignment_class(assignment.classroom)
         assignment_id = assignment.assignment_id
 
         assignment.delete()
@@ -263,7 +457,8 @@ class ClassAssignmentsView(generics.GenericAPIView):
     class on a given date (defaults to today)."""
 
     def get(self, request, class_id, *args, **kwargs):
-        get_object_or_404(Class, class_id=class_id)
+        classroom = get_object_or_404(Class, class_id=class_id)
+        _require_assignment_class(classroom)
         date_str = request.query_params.get("date")
         target_date = (
             datetime.date.fromisoformat(date_str)
@@ -289,6 +484,8 @@ class GetAssignmentsView(generics.GenericAPIView):
         class_id = request.query_params.get("class_id")
         if not class_id:
             return Response({"error": "class_id is required"}, status=status.HTTP_400_BAD_REQUEST)
+        classroom = get_object_or_404(Class, class_id=class_id)
+        _require_assignment_class(classroom)
 
         assignments_qs = Assignment.objects.filter(classroom_id=class_id)
         student_id = request.query_params.get("student_id")
@@ -311,8 +508,7 @@ class GetAssignmentsView(generics.GenericAPIView):
         return Response(result, status=status.HTTP_200_OK)
 
 class LogAttendanceView(generics.CreateAPIView):
-    """POST /log_attendance/ — record attendance for a student on a date.
-    Attendance is tracked separately from assignments."""
+    """POST /log_attendance/ — record shared attendance for a student/day."""
 
     serializer_class = LogAttendanceSerializer
 
@@ -335,6 +531,8 @@ class GetAttendanceView(generics.GenericAPIView):
         class_id = request.query_params.get("class_id")
         if not class_id:
             return Response({"error": "class_id is required"}, status=status.HTTP_400_BAD_REQUEST)
+        classroom = get_object_or_404(Class, class_id=class_id)
+        _require_assignment_class(classroom)
 
         date_str = request.query_params.get("date")
         try:
@@ -347,22 +545,23 @@ class GetAttendanceView(generics.GenericAPIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        attendance_qs = Attendance_Log.objects.filter(
-            classroom_id=class_id, date=target_date
-        )
         student_id = request.query_params.get("student_id")
-        if student_id:
-            attendance_qs = attendance_qs.filter(student_id=student_id)
-
-        result = {}
-        for log in attendance_qs.order_by("student_id"):
-            result[str(log.student_id)] = {
-                "attendance_log_id": log.attendance_log_id,
-                "student_id": log.student_id,
-                "classroom_id": log.classroom_id,
-                "attendance": log.status,
-                "date": log.date.isoformat(),
+        records = unified_attendance_records(
+            classroom_id=class_id,
+            student_id=int(student_id) if student_id else None,
+            date=target_date,
+        )
+        result = {
+            str(record["student_id"]): {
+                "attendance_log_id": record["attendance_log_id"],
+                "log_id": record["log_id"],
+                "student_id": record["student_id"],
+                "classroom_id": record["classroom_id"],
+                "attendance": record["attendance"],
+                "date": record["date"].isoformat(),
             }
+            for record in records
+        }
 
         return Response(result, status=status.HTTP_200_OK)
 
@@ -529,16 +728,30 @@ class CreateClassAccountsView(APIView):
                 status=http_status.HTTP_400_BAD_REQUEST,
             )
 
+        mode_serializer = ClassModeSerializer(data=request.data)
+        mode_serializer.is_valid(raise_exception=True)
+        modes = mode_serializer.validated_data
+
         raw_teacher_ids = _normalize_id_list(request.data.get("teacher_ids", []))
         raw_existing_student_ids = _normalize_id_list(
             request.data.get("existing_student_ids", [])
         )
         first_names = request.data.get("first_names") or []
         last_names = request.data.get("last_names") or []
-
-        if len(first_names) != len(last_names):
+        emails = request.data.get("emails")
+        if emails is None:
+            # Student email remains optional for compatibility with the original
+            # class/account flow, which only collected names.
+            emails = [""] * len(first_names)
+        elif not isinstance(emails, list):
             return Response(
-                {"error": "first_names and last_names must have the same length."},
+                {"error": "emails must be a list."},
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+
+        if len(first_names) != len(last_names) or len(first_names) != len(emails):
+            return Response(
+                {"error": "first_names, last_names, and emails must have the same length."},
                 status=http_status.HTTP_400_BAD_REQUEST,
             )
 
@@ -554,12 +767,44 @@ class CreateClassAccountsView(APIView):
         )
         student_ids = [sid for sid in raw_existing_student_ids if sid in set(valid_student_ids)]
 
+        # Validate all new-student emails before creating anything.  Blank
+        # emails retain the legacy student-account behavior and are not
+        # treated as collisions with one another.
+        student_email_errors = {}
+        seen_emails = set()
+        for index, raw_email in enumerate(emails):
+            email = str(raw_email or "").strip()
+            if not email:
+                continue
+            normalized_email = email.lower()
+            if (
+                normalized_email in seen_emails
+                or User.objects.filter(email__iexact=email).exists()
+            ):
+                student_email_errors.setdefault(index, {})["email"] = [
+                    "That email is already in use."
+                ]
+            else:
+                seen_emails.add(normalized_email)
+
+        if student_email_errors:
+            return Response(
+                {
+                    "error": "One or more student emails are already in use.",
+                    "errors": {"students": student_email_errors},
+                },
+                status=http_status.HTTP_400_BAD_REQUEST,
+            )
+
         created_students = []
 
         with transaction.atomic():
-            for raw_first, raw_last in zip(first_names, last_names):
+            for index, (raw_first, raw_last, raw_email) in enumerate(
+                zip(first_names, last_names, emails)
+            ):
                 first = (raw_first or "").strip()
                 last = (raw_last or "").strip()
+                email = str(raw_email or "").strip()
                 if not first or not last:
                     continue
 
@@ -574,12 +819,19 @@ class CreateClassAccountsView(APIView):
                     username=username,
                     first_name=first,
                     last_name=last,
+                    email=email,
                     password="studentpass",
                     role=2,
                 )
                 if student.id not in student_ids:
                     student_ids.append(student.id)
-                created_students.append({"student_id": student.id, "username": username})
+                created_students.append(
+                    {
+                        "student_id": student.id,
+                        "username": username,
+                        "email": student.email,
+                    }
+                )
 
             classroom = Class.objects.create(
                 class_name=class_name,
@@ -589,6 +841,8 @@ class CreateClassAccountsView(APIView):
                 teachers=ordered_teacher_ids,
                 students=student_ids,
                 status=True,
+                is_assignment_based=modes["is_assignment_based"],
+                is_log_based=modes["is_log_based"],
             )
 
         return Response(
@@ -596,6 +850,9 @@ class CreateClassAccountsView(APIView):
                 "class_id": classroom.class_id,
                 "teachers": classroom.teachers,
                 "students": classroom.students,
+                "is_assignment_based": classroom.is_assignment_based,
+                "is_log_based": classroom.is_log_based,
+                "class_type": classroom.class_type,
                 "created": created_students,
             },
             status=http_status.HTTP_201_CREATED,
@@ -607,36 +864,40 @@ def _range_pages(range_obj):
             range_obj.surah, range_obj.ayah_init, range_obj.ayah_final
         )
     except (ValueError, TypeError):
-        # Out-of-range surah / malformed range — contributes no pages.
         return []
 
 
-def compute_student_stats(student_id, class_id):
-    """Stats for one student in one class, from assignments and attendance.
+def _compute_unified_student_stats(student_id, classroom):
+    """Combine enabled activity streams into one flat statistics payload."""
+    assignments = []
+    logs = []
+    if classroom.is_assignment_based:
+        assignments = list(
+            Assignment.objects.filter(student_id=student_id, classroom=classroom)
+            .prefetch_related("quran_ranges")
+        )
+    if classroom.is_log_based:
+        logs = list(
+            Log.objects.filter(student_id=student_id, logged_by=classroom)
+            .prefetch_related("ranges")
+        )
 
-    - avg_score: mean of graded assignment scores (0-100); None if nothing graded.
-    - attendance_pct: share of records that are Present or Excused Absence
-      (excused absences are not counted as unexcused absences).
-    - memorized_pages: UNIQUE pages covered by passed memorization ranges,
-      so re-memorizing or overlapping ranges never double-count.
-    - reviewed_pages: TOTAL pages across passed review ranges; overlapping
-      review ranges each count toward the review workload.
-    """
-    assignments = list(
-        Assignment.objects.filter(student_id=student_id, classroom_id=class_id)
-        .prefetch_related("quran_ranges")
+    # Attendance is shared across modes.  The helper returns one latest value
+    # per day, so a quick-attendance write and a log write cannot double count.
+    attendance_records = unified_attendance_records(
+        student_id=student_id,
+        classroom_id=classroom.class_id,
+        include_logs=classroom.is_log_based,
     )
-    attendance_logs = list(
-        Attendance_Log.objects.filter(student_id=student_id, classroom_id=class_id)
+    total_records = len(attendance_records)
+    present_or_excused = sum(
+        1 for record in attendance_records if record["attendance_code"] in (0, 2)
     )
-
-    # ── Attendance (Present / Absent / Excused Absence) ──
-    total_records = len(attendance_logs)
-    present = sum(1 for log in attendance_logs if log.status == "Present")
-    excused = sum(1 for log in attendance_logs if log.status == "Excused Absence")
-    absences = sum(1 for log in attendance_logs if log.status == "Absent")
+    absences = sum(
+        1 for record in attendance_records if record["attendance_code"] == 1
+    )
     attendance_pct = (
-        round(((present + excused) / total_records) * 100, 1)
+        round(((present_or_excused / total_records) * 100), 1)
         if total_records
         else None
     )
@@ -644,34 +905,63 @@ def compute_student_stats(student_id, class_id):
         round((absences / total_records) * 100, 1) if total_records else None
     )
 
-    # ── Assignment scores ──
     scores = [a.score for a in assignments if a.score is not None]
     avg_score = round(sum(scores) / len(scores), 1) if scores else None
+    behaviors = [log.behavior for log in logs if log.behavior is not None]
+    avg_behavior = round(sum(behaviors) / len(behaviors), 1) if behaviors else None
 
-    # ── Quran pages (only ranges graded as passed count) ──
+    ranges = []
+    if classroom.is_assignment_based:
+        ranges.extend(
+            range_obj
+            for assignment in assignments
+            for range_obj in assignment.quran_ranges.all()
+        )
+    if classroom.is_log_based:
+        ranges.extend(
+            range_obj for log in logs for range_obj in log.ranges.all()
+        )
+
     memorized_page_set = set()
     reviewed_pages = 0
-    for assignment in assignments:
-        for r in assignment.quran_ranges.all():
-            if not r.passed:
-                continue
-            pages = _range_pages(r)
-            if r.log_type == 1:  # Memorization
-                memorized_page_set.update(pages)
-            elif r.log_type == 2:  # Review
-                reviewed_pages += len(pages)
+    for range_obj in ranges:
+        # Log ranges must obey the same passed rule as assignment ranges.
+        if range_obj.passed is not True:
+            continue
+        pages = _range_pages(range_obj)
+        if range_obj.log_type == 1:
+            # A page memorized in several sessions is still one memorized page.
+            memorized_page_set.update(pages)
+        elif range_obj.log_type == 2:
+            # Review is a session total: duplicate/overlapping passed ranges
+            # intentionally count again.
+            reviewed_pages += len(pages)
 
     return {
-        "student_id": student_id,
-        "class_id": class_id,
         "assignment_count": len(assignments),
-        "avg_score": avg_score,
+        "log_count": len(logs),
         "attendance_count": total_records,
         "attendance_pct": attendance_pct,
         "unexcused_absence_pct": unexcused_absence_pct,
+        "avg_score": avg_score,
+        "avg_behavior": avg_behavior,
         "memorized_pages": len(memorized_page_set),
         "reviewed_pages": reviewed_pages,
     }
+
+
+def compute_student_stats(student_id, class_id):
+    """Return one unified set of student statistics for every class mode."""
+    classroom = get_object_or_404(Class, class_id=class_id)
+    result = {
+        "student_id": student_id,
+        "class_id": class_id,
+        "class_type": classroom.class_type,
+        "is_assignment_based": classroom.is_assignment_based,
+        "is_log_based": classroom.is_log_based,
+    }
+    result.update(_compute_unified_student_stats(student_id, classroom))
+    return result
 
 
 class StudentClassStatsView(generics.GenericAPIView):
@@ -903,51 +1193,67 @@ class ClassAverageStatsView(generics.GenericAPIView):
     def get(self, request, class_id, *args, **kwargs):
         classroom = get_object_or_404(Class, class_id=class_id)
         student_ids = list(classroom.students or [])
+        active_ids = []
 
-        # Include any student with assignments or attendance in this class
-        # even if omitted from the JSON list.
-        assigned_ids = list(
-            Assignment.objects.filter(classroom=classroom)
-            .values_list("student_id", flat=True)
-            .distinct()
-        )
-        attended_ids = list(
-            Attendance_Log.objects.filter(classroom=classroom)
-            .values_list("student_id", flat=True)
-            .distinct()
-        )
-        all_student_ids = list(
-            dict.fromkeys([*student_ids, *assigned_ids, *attended_ids])
+        if classroom.is_assignment_based:
+            active_ids.extend(
+                Assignment.objects.filter(classroom=classroom)
+                .values_list("student_id", flat=True)
+                .distinct()
+            )
+        if classroom.is_log_based:
+            active_ids.extend(
+                Log.objects.filter(logged_by=classroom)
+                .values_list("student_id", flat=True)
+                .distinct()
+            )
+        # Attendance is a shared stream, not an assignment-only stream.
+        active_ids.extend(
+            record["student_id"]
+            for record in unified_attendance_records(
+                classroom_id=classroom.class_id,
+                include_logs=classroom.is_log_based,
+            )
         )
 
+        all_student_ids = list(dict.fromkeys([*student_ids, *active_ids]))
         per_student = [compute_student_stats(sid, class_id) for sid in all_student_ids]
-        active = [
-            s for s in per_student
-            if s["assignment_count"] > 0 or s["attendance_count"] > 0
-        ]
 
         def _average(values):
             values = [v for v in values if v is not None]
             return round(sum(values) / len(values), 1) if values else None
 
-        return Response(
-            {
-                "class_id": class_id,
-                "student_count": len(all_student_ids),
-                "active_student_count": len(active),
-                "avg_attendance_pct": _average(
-                    [s["attendance_pct"] for s in active]
-                ),
-                "avg_score": _average([s["avg_score"] for s in active]),
-                "avg_memorized_pages": _average(
-                    [float(s["memorized_pages"]) for s in active]
-                ),
-                "avg_reviewed_pages": _average(
-                    [float(s["reviewed_pages"]) for s in active]
-                ),
-            },
-            status=status.HTTP_200_OK,
-        )
+        active = [
+            s for s in per_student
+            if s["assignment_count"] > 0
+            or s["attendance_count"] > 0
+            or s["log_count"] > 0
+        ]
+
+        # One flat set of averages is used for assignment, log, and hybrid
+        # classes.  Missing score/behavior/attendance values are omitted from
+        # their respective averages; page averages include active zero values.
+        result = {
+            "class_id": class_id,
+            "class_type": classroom.class_type,
+            "is_assignment_based": classroom.is_assignment_based,
+            "is_log_based": classroom.is_log_based,
+            "student_count": len(all_student_ids),
+            "active_student_count": len(active),
+            "avg_unexcused_absence_pct": _average(
+                [s["unexcused_absence_pct"] for s in active]
+            ),
+            "avg_memorized_pages": _average(
+                [s["memorized_pages"] for s in active]
+            ),
+            "avg_reviewed_pages": _average(
+                [s["reviewed_pages"] for s in active]
+            ),
+            "avg_behavior": _average([s["avg_behavior"] for s in active]),
+            "avg_score": _average([s["avg_score"] for s in active]),
+        }
+
+        return Response(result, status=status.HTTP_200_OK)
 
 # ── Parent portal ────────────────────────────────────────────────────────────
 
@@ -995,17 +1301,32 @@ class ParentChildrenView(APIView):
         for classroom in Class.objects.all():
             enrolled_by_class[classroom.class_id] = set(classroom.students or [])
 
-        # Also surface classes where a child has assignments or attendance,
-        # even if they were dropped from the class's students list.
-        active_class_ids = set(
-            Assignment.objects.filter(
-                student_id__in=[c.id for c in children]
-            ).values_list("classroom_id", flat=True)
-        ) | set(
-            Attendance_Log.objects.filter(
-                student_id__in=[c.id for c in children]
-            ).values_list("classroom_id", flat=True)
+        # Also surface classes where each child has activity in an enabled mode,
+        # even if they were dropped from the class's students list.  Canonical
+        # attendance is shared; disabled assignment/log records are not activity.
+        child_ids = [child.id for child in children]
+        active_class_ids = {child_id: set() for child_id in child_ids}
+        activity_queries = (
+            (
+                Assignment.objects.filter(
+                    student_id__in=child_ids,
+                    classroom__is_assignment_based=True,
+                ),
+                "classroom_id",
+            ),
+            (Attendance_Log.objects.filter(student_id__in=child_ids), "classroom_id"),
+            (
+                Log.objects.filter(
+                    student_id__in=child_ids,
+                    logged_by__is_log_based=True,
+                ),
+                "logged_by_id",
+            ),
         )
+        for activity_qs, class_field in activity_queries:
+            activity = activity_qs.values_list(class_field, "student_id")
+            for class_id, student_id in activity:
+                active_class_ids[student_id].add(class_id)
 
         classes_by_id = {c.class_id: c for c in Class.objects.all()}
 
@@ -1015,7 +1336,7 @@ class ParentChildrenView(APIView):
                 cid
                 for cid, student_ids in enrolled_by_class.items()
                 if child.id in student_ids
-            } | active_class_ids
+            } | active_class_ids[child.id]
 
             classes = []
             for class_id in sorted(class_ids):
@@ -1026,6 +1347,9 @@ class ParentChildrenView(APIView):
                     {
                         "class_id": classroom.class_id,
                         "class_name": classroom.class_name,
+                        "class_type": classroom.class_type,
+                        "is_assignment_based": classroom.is_assignment_based,
+                        "is_log_based": classroom.is_log_based,
                         "stats": compute_student_stats(child.id, class_id),
                     }
                 )
@@ -1116,7 +1440,10 @@ class ParentAssignmentsView(APIView):
             )
 
         assignments = (
-            Assignment.objects.filter(student_id=student_id)
+            Assignment.objects.filter(
+                student_id=student_id,
+                classroom__is_assignment_based=True,
+            )
             .prefetch_related("quran_ranges")
             .order_by("-date_due", "-assignment_id")
         )
@@ -1207,7 +1534,10 @@ class ParentMemorizationTimelineView(APIView):
             )
 
         assignment = get_object_or_404(
-            Assignment, assignment_id=assignment_id, assignment_type="QuranRange"
+            Assignment,
+            assignment_id=assignment_id,
+            assignment_type="QuranRange",
+            classroom__is_assignment_based=True,
         )
 
         if not _is_parent_of(request.user, assignment.student_id):

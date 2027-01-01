@@ -269,21 +269,27 @@ def _sync_parent_children(parent_user, new_child_ids):
 
 
 def _find_collision_error(username, email, exclude_user_id=None):
+    """Return every credential collision so callers can show all bad fields."""
+    errors = {}
     if username:
         qs = User.objects.filter(username__iexact=username)
         if exclude_user_id is not None:
             qs = qs.exclude(id=exclude_user_id)
         if qs.exists():
-            return {"username": ["That username is already taken."]}
+            errors["username"] = ["That username is already taken."]
 
     if email:
         qs = User.objects.filter(email__iexact=email)
         if exclude_user_id is not None:
             qs = qs.exclude(id=exclude_user_id)
         if qs.exists():
-            return {"email": ["That email is already in use."]}
+            errors["email"] = ["That email is already in use."]
 
-    return None
+    return errors or None
+
+
+def _collision_message(errors):
+    return "; ".join(messages[0] for messages in errors.values())
 
 
 def _upsert_user_from_data(data, *, is_update_endpoint=False):
@@ -317,6 +323,7 @@ def _upsert_user_from_data(data, *, is_update_endpoint=False):
 
     with transaction.atomic():
         if role_name == "Student":
+            email = (data.get("email") or "").strip()
             if existing is None:
                 username_base = f"{first_name}{last_name}"
                 username = username_base
@@ -325,19 +332,47 @@ def _upsert_user_from_data(data, *, is_update_endpoint=False):
                     suffix += 1
                     username = f"{username_base}{suffix}"
 
+                collision_errors = _find_collision_error(username, email)
+                if collision_errors:
+                    return Response(
+                        {
+                            "error": _collision_message(collision_errors),
+                            "errors": collision_errors,
+                        },
+                        status=http_status.HTTP_400_BAD_REQUEST,
+                    )
                 user = User.objects.create_user(
                     username=username,
                     first_name=first_name,
                     last_name=last_name,
+                    email=email,
                     password="studentpass",
                     role=role_int,
                 )
                 created = True
             else:
                 user = existing
+                if email:
+                    collision_errors = _find_collision_error(
+                        user.username,
+                        email,
+                        exclude_user_id=user.id,
+                    )
+                    if collision_errors:
+                        return Response(
+                            {
+                                "error": _collision_message(collision_errors),
+                                "errors": collision_errors,
+                            },
+                            status=http_status.HTTP_400_BAD_REQUEST,
+                        )
                 user.first_name = first_name
                 user.last_name = last_name
-                user.save(update_fields=["first_name", "last_name"])
+                update_fields = ["first_name", "last_name"]
+                if email:
+                    user.email = email
+                    update_fields.append("email")
+                user.save(update_fields=update_fields)
                 created = False
 
             if "class_id" in data:
@@ -354,6 +389,7 @@ def _upsert_user_from_data(data, *, is_update_endpoint=False):
                 {
                     "id": user.id,
                     "username": user.username,
+                    "email": user.email,
                     "role": user.role,
                     "updated": not created,
                 },
@@ -383,9 +419,8 @@ def _upsert_user_from_data(data, *, is_update_endpoint=False):
             exclude_user_id=existing.id if existing else None,
         )
         if collision_errors:
-            first_msg = next(iter(collision_errors.values()))[0]
             return Response(
-                {"error": first_msg, "errors": collision_errors},
+                {"error": _collision_message(collision_errors), "errors": collision_errors},
                 status=http_status.HTTP_400_BAD_REQUEST,
             )
 
@@ -559,7 +594,7 @@ class BulkImportClassesView(APIView):
                 exclude_user_id=matched.id,
             )
             if collision:
-                msg = next(iter(collision.values()))[0]
+                msg = _collision_message(collision)
                 raise ValueError(f"Teacher {first_name} {last_name}: {msg}")
 
             matched.first_name = first_name
@@ -581,7 +616,7 @@ class BulkImportClassesView(APIView):
 
         collision = _find_collision_error(username, email)
         if collision:
-            msg = next(iter(collision.values()))[0]
+            msg = _collision_message(collision)
             raise ValueError(f"Teacher {first_name} {last_name}: {msg}")
 
         teacher = User.objects.create_user(
@@ -691,11 +726,27 @@ class BulkImportClassesView(APIView):
                             class_name__iexact=class_name
                         ).first()
 
+                    mode_data = {
+                        "is_assignment_based": raw_cls.get(
+                            "is_assignment_based",
+                            classroom.is_assignment_based if classroom else True,
+                        ),
+                        "is_log_based": raw_cls.get(
+                            "is_log_based",
+                            classroom.is_log_based if classroom else False,
+                        ),
+                    }
+                    mode_serializer = ClassModeSerializer(data=mode_data)
+                    mode_serializer.is_valid(raise_exception=True)
+                    modes = mode_serializer.validated_data
+
                     if classroom is not None:
                         classroom.class_name = class_name
                         classroom.program = program
                         classroom.schedule = schedule
                         classroom.room = room
+                        classroom.is_assignment_based = modes["is_assignment_based"]
+                        classroom.is_log_based = modes["is_log_based"]
                         merged_teachers = _normalize_id_list(classroom.teachers or [])
                         for tid in teacher_ids:
                             if tid not in merged_teachers:
@@ -717,6 +768,8 @@ class BulkImportClassesView(APIView):
                             teachers=teacher_ids,
                             students=student_ids,
                             status=True,
+                            is_assignment_based=modes["is_assignment_based"],
+                            is_log_based=modes["is_log_based"],
                         )
                         created_classes.append(classroom.class_id)
         except ValueError as exc:
@@ -787,7 +840,7 @@ class BulkImportUsersView(APIView):
                         exclude_user_id=user.id if user else None,
                     )
                     if collision:
-                        msg = next(iter(collision.values()))[0]
+                        msg = _collision_message(collision)
                         raise ValueError(f"{first_name} {last_name}: {msg}")
 
                     if user is not None:

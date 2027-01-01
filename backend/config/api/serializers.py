@@ -2,6 +2,7 @@ import datetime
 from rest_framework import serializers
 from django.contrib.auth import get_user_model
 from .models import *
+from .attendance import normalize_attendance, synchronize_attendance, unified_attendance_records
 from django.utils import timezone
 from datetime import timedelta
 from django.db import transaction
@@ -44,15 +45,46 @@ class AdminUserSerializer(serializers.ModelSerializer):
         fields = ["id", "first_name", "last_name", "username", "email", "role"]
  
     
+class ClassModeSerializer(serializers.Serializer):
+    """Validate class tracking flags, defaulting legacy requests to assignments."""
+
+    is_assignment_based = serializers.BooleanField(required=False)
+    is_log_based = serializers.BooleanField(required=False)
+
+    def validate(self, data):
+        assignment_based = data.get("is_assignment_based", True)
+        log_based = data.get("is_log_based", False)
+        if not assignment_based and not log_based:
+            raise serializers.ValidationError(
+                {"is_log_based": "At least one class tracking mode must be selected."}
+            )
+        data["is_assignment_based"] = assignment_based
+        data["is_log_based"] = log_based
+        return data
+
+
 class CreateClassSerializer(serializers.Serializer):
     class_name = serializers.CharField()
+    is_assignment_based = serializers.BooleanField(required=False, default=True)
+    is_log_based = serializers.BooleanField(required=False, default=False)
+
+    def validate(self, data):
+        if not data["is_assignment_based"] and not data["is_log_based"]:
+            raise serializers.ValidationError(
+                {"is_log_based": "At least one class tracking mode must be selected."}
+            )
+        return data
 
     def create(self, validated_data):
         user = self.context["request"].user
-        
-        classroom = Class.objects.create(teacher =  [user],class_name = validated_data["class_name"])
-
+        classroom = Class.objects.create(
+            teachers=[user.id],
+            class_name=validated_data["class_name"],
+            is_assignment_based=validated_data["is_assignment_based"],
+            is_log_based=validated_data["is_log_based"],
+        )
         return classroom
+
 
 class ClassSerializer(serializers.ModelSerializer):
     id = serializers.IntegerField(source="class_id", read_only=True)
@@ -60,7 +92,8 @@ class ClassSerializer(serializers.ModelSerializer):
 
     status = serializers.SerializerMethodField()
     students = serializers.SerializerMethodField()
-
+    student_ids = serializers.SerializerMethodField()
+    class_type = serializers.ReadOnlyField()
 
     class Meta:
         model = Class
@@ -70,17 +103,25 @@ class ClassSerializer(serializers.ModelSerializer):
             "program",
             "teachers",
             "students",
+            "student_ids",
             "schedule",
             "room",
             "status",
+            "is_assignment_based",
+            "is_log_based",
+            "class_type",
         ]
 
     def get_students(self, obj):
         return len(obj.students or [])
 
+    def get_student_ids(self, obj):
+        return obj.students or []
+
     def get_status(self, obj):
         return "active" if obj.status else "inactive"
-        
+
+
 class UpdateClassSerializer(serializers.ModelSerializer):
     class Meta:
         model = Class
@@ -92,7 +133,20 @@ class UpdateClassSerializer(serializers.ModelSerializer):
             "status",
             "teachers",
             "students",
+            "is_assignment_based",
+            "is_log_based",
         ]
+
+    def validate(self, data):
+        assignment_based = data.get(
+            "is_assignment_based", self.instance.is_assignment_based
+        )
+        log_based = data.get("is_log_based", self.instance.is_log_based)
+        if not assignment_based and not log_based:
+            raise serializers.ValidationError(
+                {"is_log_based": "At least one class tracking mode must be selected."}
+            )
+        return data
 
     def update(self, instance, validated_data):
         teachers = validated_data.pop("teachers", None)
@@ -157,21 +211,22 @@ class LogAttendanceSerializer(serializers.Serializer):
         }
 
     def create(self, validated_data):
-        student = User.objects.get(id=validated_data["student_id"])
-        classroom = Class.objects.get(class_id=validated_data["classroom_id"])
-        status = validated_data["attendance"]
-        log_date = validated_data["date"]
-
-        # One record per student/class/day: re-logging the same day updates the
-        # existing record instead of creating a duplicate.
-        attendance_log, _created = Attendance_Log.objects.update_or_create(
+        student = get_object_or_404(User, id=validated_data["student_id"])
+        classroom = get_object_or_404(Class, class_id=validated_data["classroom_id"])
+        if not classroom.is_assignment_based:
+            raise serializers.ValidationError(
+                {"classroom_id": "Assignment attendance is not enabled for this class."}
+            )
+        # Attendance is shared by assignment and hybrid classes.  The helper
+        # also maintains a partial Log so Quick Attendance and the log screen
+        # always see the same value.
+        return synchronize_attendance(
             student=student,
             classroom=classroom,
-            date=log_date,
-            defaults={"status": status},
+            date=validated_data["date"],
+            attendance=validated_data["attendance"],
+            create_partial_log=True,
         )
-
-        return attendance_log
 
 
 class QuranRangeSerializer(serializers.Serializer):
@@ -284,6 +339,10 @@ class CreateAssignmentSerializer(serializers.Serializer):
         ranges_data = validated_data.pop("ranges", [])
         student = get_object_or_404(User, id=validated_data["student_id"])
         classroom = get_object_or_404(Class, class_id=validated_data["class_id"])
+        if not classroom.is_assignment_based:
+            raise serializers.ValidationError(
+                {"class_id": "Assignments are not enabled for this class."}
+            )
         date_assigned = validated_data["date_assigned"]
 
         with transaction.atomic():
@@ -301,8 +360,96 @@ class CreateAssignmentSerializer(serializers.Serializer):
                 _create_ranges_for_assignment(assignment, ranges_data)
 
         return assignment
-    
-      
+
+
+def _create_ranges_for_log(log, ranges_data):
+    for range_data in ranges_data:
+        passed = range_data.get("passed", None)
+        log_type = range_data.get("log_type", None)
+
+        if range_data["input_type"] == "ayah":
+            QuranRange.objects.create(
+                log=log,
+                passed=passed,
+                log_type=log_type,
+                surah=range_data["surah"],
+                ayah_init=range_data["ayah_init"],
+                ayah_final=range_data["ayah_final"],
+            )
+        else:
+            resolved_ranges = resolvePages.pagesToSurah(
+                range_data["page_init"],
+                range_data["page_final"],
+            )
+            for resolved in resolved_ranges:
+                QuranRange.objects.create(
+                    log=log,
+                    passed=passed,
+                    log_type=log_type,
+                    surah=resolved["surah"],
+                    ayah_init=resolved["ayah_init"],
+                    ayah_final=resolved["ayah_final"],
+                )
+
+
+class CreateLogSerializer(serializers.Serializer):
+    student_id = serializers.IntegerField()
+    class_id = serializers.IntegerField()
+    behavior = serializers.IntegerField(
+        min_value=1, max_value=5, required=False, allow_null=True
+    )
+    attendance = serializers.IntegerField(min_value=0, max_value=2, required=False)
+    comments = serializers.CharField(required=False, allow_blank=True, default="")
+    date = serializers.DateField(default=timezone.localdate)
+    ranges = QuranRangeSerializer(many=True, required=False, default=list)
+
+    def create(self, validated_data):
+        ranges_data = validated_data.pop("ranges", [])
+        student = get_object_or_404(User, id=validated_data["student_id"])
+        classroom = get_object_or_404(Class, class_id=validated_data["class_id"])
+        if not classroom.is_log_based:
+            raise serializers.ValidationError(
+                {"class_id": "Logs are not enabled for this class."}
+            )
+        log_date = validated_data["date"]
+        attendance_code = validated_data.get("attendance")
+        if attendance_code is None:
+            # Completing a partial quick-attendance log without resending the
+            # attendance step must not reset it to Present.
+            existing = unified_attendance_records(
+                student_id=student.id,
+                classroom_id=classroom.class_id,
+                date=log_date,
+            )
+            attendance_code = existing[0]["attendance_code"] if existing else 0
+
+        with transaction.atomic():
+            # Keep the historical behavior: one log per student/class/day.
+            Log.objects.filter(
+                student=student,
+                logged_by=classroom,
+                date=log_date,
+            ).delete()
+
+            log = Log.objects.create(
+                student=student,
+                logged_by=classroom,
+                comments=validated_data.get("comments", ""),
+                date=log_date,
+                behavior=validated_data.get("behavior", 5),
+                attendance=attendance_code,
+            )
+            _create_ranges_for_log(log, ranges_data)
+            synchronize_attendance(
+                student=student,
+                classroom=classroom,
+                date=log_date,
+                attendance=attendance_code,
+            )
+
+        return log
+
+
 # ── Student ──────────────────────────────────────────────────────────────────
 class StudentSerializer(serializers.ModelSerializer):
     id = serializers.IntegerField(read_only=True)

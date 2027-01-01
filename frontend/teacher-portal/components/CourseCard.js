@@ -16,6 +16,8 @@
 
 import { View, Text, Pressable, StyleSheet } from 'react-native';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
+import ClassModeBadge from './ClassModeBadge';
+import { getClassMode } from '../utils/classMode';
 
 // High-visibility theme palette mirroring the Bronze and White layout
 const BRONZE_COLORS = {
@@ -31,7 +33,8 @@ const BRONZE_COLORS = {
 };
 
 export default function CourseCard({ course, onViewDetails, style }) {
-  const isActive = course.status === 'active';
+  const isActive = course.status === 'active' || course.status === true;
+  const mode = getClassMode(course, course.stats);
 
   return (
     <View style={[styles.card, style]}>
@@ -44,13 +47,14 @@ export default function CourseCard({ course, onViewDetails, style }) {
 
         <View style={styles.titleWrap}>
           <Text style={styles.title} numberOfLines={2}>
-            {course.title}
+            {course.title ?? course.class_name ?? course.name ?? 'Class'}
           </Text>
           {course.program ? (
             <Text style={styles.program} numberOfLines={1}>
               {course.program}
             </Text>
           ) : null}
+          <ClassModeBadge course={course} style={styles.modeBadge} />
         </View>
 
         {/* Live / Status Pill */}
@@ -85,7 +89,9 @@ export default function CourseCard({ course, onViewDetails, style }) {
         style={({ pressed }) => [styles.detailsBtn, pressed && styles.detailsBtnPressed]}
         onPress={onViewDetails}
       >
-        <Text style={styles.detailsBtnText}>Open Student Logs</Text>
+        <Text style={styles.detailsBtnText}>
+          {mode.mode === 'assignment' ? 'Open Assignments' : mode.mode === 'log' ? 'Open Daily Logs' : 'Open Logs & Assignments'}
+        </Text>
         <Ionicons name="arrow-forward-circle" size={22} color="#FFFFFF" />
       </Pressable>
     </View>
@@ -130,6 +136,7 @@ const styles = StyleSheet.create({
     textTransform: 'uppercase',
     letterSpacing: 0.5,
   },
+  modeBadge: { marginTop: 8 },
   badge: {
     flexDirection: 'row',
     alignItems: 'center',

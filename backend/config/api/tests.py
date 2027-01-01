@@ -466,19 +466,21 @@ class StatsFlowTests(TestCase):
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data["student_count"], 3)
         self.assertEqual(res.data["active_student_count"], 2)
-        # avg of 50.0 and 100.0
-        self.assertEqual(res.data["avg_attendance_pct"], 75.0)
+        # Average unexcused absence of 50.0% and 0.0%.
+        self.assertEqual(res.data["avg_unexcused_absence_pct"], 25.0)
         # Only student 1 has assignment scores (avg 70.0); page averages cover
         # both active students, so student2's zeros pull them down.
         self.assertEqual(res.data["avg_score"], 70.0)
         self.assertEqual(res.data["avg_memorized_pages"], 1.0)  # (2 + 0) / 2
         self.assertEqual(res.data["avg_reviewed_pages"], 2.5)  # (5 + 0) / 2
 
-    def test_class_stats_has_no_behavior_or_legacy_fields(self):
+    def test_class_stats_has_one_unified_metric_set(self):
         res = self.client.get(f"/api/stats/class/{self.classroom.class_id}/")
         self.assertEqual(res.status_code, 200, res.data)
-        for legacy in ("avg_behavior", "avg_absence_pct", "avg_unexcused_absence_pct"):
-            self.assertNotIn(legacy, res.data)
+        self.assertIsNone(res.data["avg_behavior"])
+        self.assertIsNone(res.data["avg_unexcused_absence_pct"])
+        self.assertNotIn("assignment_stats", res.data)
+        self.assertNotIn("log_stats", res.data)
 
     def test_class_stats_empty_class(self):
         empty = Class.objects.create(class_name="Empty 101", teachers=[self.teacher.id])
@@ -486,7 +488,7 @@ class StatsFlowTests(TestCase):
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(res.data["student_count"], 0)
         self.assertEqual(res.data["active_student_count"], 0)
-        self.assertIsNone(res.data["avg_attendance_pct"])
+        self.assertIsNone(res.data["avg_unexcused_absence_pct"])
         self.assertIsNone(res.data["avg_score"])
 
 

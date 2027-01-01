@@ -163,7 +163,7 @@ export default function ManageCourses({ navigation }) {
           ) : (
             <View style={styles.cardGrid}>
               {courses.map((course) => (
-                <View key={course.id ?? course._id} style={styles.cardContainer}>
+                <View key={course.class_id ?? course.id ?? course._id} style={styles.cardContainer}>
                   <CourseCard
                     course={course}
                     onViewDetails={() => navigation.navigate('CourseView', { course })}

@@ -5,6 +5,12 @@
 // Lets a user create a new Class and attach unlimited Teachers and Students,
 // either by picking existing accounts (with live search filtering) or creating
 // new ones (with collision/duplicate checks matching AddUser).
+//
+// The screen is organized into four sections: Class Details, Class Config,
+// Teachers, and Students. Class Config is preset-driven (Hifz / Islamic
+// Studies) with a Custom preset that reveals every setting. Presets only
+// pre-fill the is_assignment_based / is_log_based flags the backend already
+// accepts, so this is purely a frontend concern — no API changes needed.
 // -----------------------------------------------------------------------------
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -15,6 +21,7 @@ import {
   Pressable,
   ScrollView,
   StyleSheet,
+  Switch,
   ActivityIndicator,
   Alert,
 } from 'react-native';
@@ -39,6 +46,36 @@ const BRONZE_COLORS = {
   success: '#01885B',
 };
 
+// Class configuration presets. Each preset pre-fills the same flags the
+// backend already accepts. When more configuration settings are added later,
+// extend `settings` here and add matching rows to the Custom panel below.
+const CLASS_PRESETS = [
+  {
+    id: 'hifz',
+    title: 'Hifz Preset',
+    icon: 'book-outline',
+    description: 'Quran memorization tracked with daily progress logs.',
+    settings: { is_assignment_based: false, is_log_based: true },
+    tags: ['Log Based'],
+  },
+  {
+    id: 'islamic_studies',
+    title: 'Islamic Studies Preset',
+    icon: 'school-outline',
+    description: 'Homework, quizzes, and graded assignments.',
+    settings: { is_assignment_based: true, is_log_based: false },
+    tags: ['Assignment Based'],
+  },
+];
+
+const CUSTOM_PRESET = {
+  id: 'custom',
+  title: 'Custom Preset',
+  icon: 'options-outline',
+  description: 'Reveal every setting and configure this class yourself.',
+  tags: ['All Settings'],
+};
+
 const emptyTeacherRow = () => ({
   mode: 'existing', // 'existing' | 'new'
   existing: null,
@@ -61,6 +98,7 @@ const emptyStudentRow = () => ({
   dropdownOpen: false,
   first_name: '',
   last_name: '',
+  email: '',
   existingMatch: null,
   checking: false,
 });
@@ -84,6 +122,14 @@ export default function CreateClassAccountsScreen({ navigation }) {
   const [program, setProgram] = useState('');
   const [schedule, setSchedule] = useState('');
   const [room, setRoom] = useState('');
+  const [isAssignmentBased, setIsAssignmentBased] = useState(true);
+  const [isLogBased, setIsLogBased] = useState(false);
+
+  // --- Class config preset ---
+  // 'hifz' | 'islamic_studies' | 'custom'. Defaults to the preset that matches
+  // the original switch defaults (assignment on, log off), so behavior is
+  // unchanged until the user interacts with the presets.
+  const [presetMode, setPresetMode] = useState('islamic_studies');
 
   // Duplicate class detection
   const [allClasses, setAllClasses] = useState([]);
@@ -91,6 +137,7 @@ export default function CreateClassAccountsScreen({ navigation }) {
   const [checkingClassName, setCheckingClassName] = useState(false);
 
   // Directory users for searchable dropdowns
+  const [allUsers, setAllUsers] = useState([]);
   const [allTeachers, setAllTeachers] = useState([]);
   const [allStudents, setAllStudents] = useState([]);
   const [directoryLoading, setDirectoryLoading] = useState(false);
@@ -145,7 +192,8 @@ export default function CreateClassAccountsScreen({ navigation }) {
       }
       if (usersRes.status === 'fulfilled') {
         const raw = usersRes.value.data;
-        const list = Array.isArray(raw) ? raw : raw?.users ?? [];
+        const list = Array.isArray(raw) ? raw : raw?.users ?? raw?.results ?? [];
+        setAllUsers(list);
         setAllTeachers(list.filter(isTeacherUser));
         setAllStudents(list.filter(isStudentUser));
       }
@@ -181,6 +229,22 @@ export default function CreateClassAccountsScreen({ navigation }) {
 
     return () => clearTimeout(timer);
   }, [className, allClasses]);
+
+  // Apply a class config preset. 'custom' keeps the current flag values and
+  // just reveals the full settings panel; named presets snap the flags to the
+  // preset's values. Either way the submitted payload shape is unchanged.
+  const applyPreset = useCallback((presetId) => {
+    setPresetMode(presetId);
+
+    if (presetId === 'custom') return;
+
+    const preset = CLASS_PRESETS.find((p) => p.id === presetId);
+    if (!preset) return;
+
+    setIsAssignmentBased(preset.settings.is_assignment_based);
+    setIsLogBased(preset.settings.is_log_based);
+    setErrors((prev) => ({ ...prev, mode: undefined }));
+  }, []);
 
   const runDuplicateLookup = useCallback((group, index, role, first, last) => {
     const key = `${group}-${index}`;
@@ -265,8 +329,33 @@ export default function CreateClassAccountsScreen({ navigation }) {
     if (!program.trim()) next.program = 'Program is required.';
     if (!schedule.trim()) next.schedule = 'Schedule is required.';
     if (!room.trim()) next.room = 'Room is required.';
+    if (!isAssignmentBased && !isLogBased) {
+      next.mode = 'Select Assignment Based, Log Based, or both.';
+    }
 
-    const tErrs = teachers.map((t) => {
+    const newEmailRows = [
+      ...teachers.map((row, index) => ({ group: 'teacher', index, row })),
+      ...students.map((row, index) => ({ group: 'student', index, row })),
+    ];
+    const hasEmailCollision = (group, index, email, existingMatch = null) => {
+      const normalizedEmail = email.trim().toLowerCase();
+      const duplicateInForm = newEmailRows.some(
+        (other) =>
+          (other.group !== group || other.index !== index) &&
+          other.row.mode === 'new' &&
+          (other.row.email || '').trim().toLowerCase() === normalizedEmail
+      );
+      const emailOwner = allUsers.find(
+        (user) => (user.email || '').trim().toLowerCase() === normalizedEmail
+      );
+      return (
+        duplicateInForm ||
+        (emailOwner &&
+          String(emailOwner.id) !== String(existingMatch?.id))
+      );
+    };
+
+    const tErrs = teachers.map((t, index) => {
       const e = {};
       if (t.mode === 'existing') {
         if (!t.existing) e.existing = 'Select an existing teacher.';
@@ -278,6 +367,8 @@ export default function CreateClassAccountsScreen({ navigation }) {
           e.email = 'Email is required.';
         } else if (!isValidEmail(t.email.trim())) {
           e.email = 'Enter a valid email.';
+        } else if (hasEmailCollision('teacher', index, t.email, t.existingMatch)) {
+          e.email = 'That email is already in use.';
         }
         const pwErr = validatePassword(t.password);
         if (pwErr) e.password = pwErr;
@@ -291,13 +382,18 @@ export default function CreateClassAccountsScreen({ navigation }) {
     });
     if (tErrs.some((e) => Object.keys(e).length > 0)) next.teachers = tErrs;
 
-    const sErrs = students.map((s) => {
+    const sErrs = students.map((s, index) => {
       const e = {};
       if (s.mode === 'existing') {
         if (!s.existing) e.existing = 'Select an existing student.';
       } else {
         if (!s.first_name.trim()) e.first_name = 'Required';
         if (!s.last_name.trim()) e.last_name = 'Required';
+        if (s.email.trim() && !isValidEmail(s.email.trim())) {
+          e.email = 'Enter a valid email.';
+        } else if (s.email.trim() && hasEmailCollision('student', index, s.email)) {
+          e.email = 'That email is already in use.';
+        }
       }
       return e;
     });
@@ -324,6 +420,8 @@ export default function CreateClassAccountsScreen({ navigation }) {
 
     setSubmitting(true);
     setResult(null);
+    let creatingTeacherIndex = null;
+    let newStudentRowIndexes = [];
 
     try {
       // 1. Upsert any new teachers first so we have their IDs
@@ -333,6 +431,7 @@ export default function CreateClassAccountsScreen({ navigation }) {
         if (t.mode === 'existing') {
           resolvedTeacherIds.push(t.existing.id);
         } else {
+          creatingTeacherIndex = i;
           const payload = {
             role: 'Teacher',
             first_name: t.first_name.trim(),
@@ -346,6 +445,7 @@ export default function CreateClassAccountsScreen({ navigation }) {
             ? await api.put(endpoint, payload)
             : await api.post(endpoint, payload);
           resolvedTeacherIds.push(res.data.id);
+          creatingTeacherIndex = null;
         }
       }
 
@@ -354,17 +454,24 @@ export default function CreateClassAccountsScreen({ navigation }) {
         .filter((s) => s.mode === 'existing' && s.existing)
         .map((s) => s.existing.id);
 
-      const newStudents = students.filter((s) => s.mode === 'new');
+      const newStudentEntries = students
+        .map((row, index) => ({ row, index }))
+        .filter(({ row }) => row.mode === 'new');
+      newStudentRowIndexes = newStudentEntries.map(({ index }) => index);
+      const newStudents = newStudentEntries.map(({ row }) => row);
 
       const payload = {
         class_name: className.trim(),
         program: program.trim(),
         schedule: schedule.trim(),
         room: room.trim(),
+        is_assignment_based: isAssignmentBased,
+        is_log_based: isLogBased,
         teacher_ids: resolvedTeacherIds,
         existing_student_ids: existingStudentIds,
         first_names: newStudents.map((s) => s.first_name.trim()),
         last_names: newStudents.map((s) => s.last_name.trim()),
+        emails: newStudents.map((s) => s.email.trim()),
       };
 
       const response = await api.post('/create_class_accounts/', payload);
@@ -372,6 +479,48 @@ export default function CreateClassAccountsScreen({ navigation }) {
     } catch (err) {
       console.error(err?.response?.data || err);
       const fieldErrors = err?.response?.data?.errors;
+      const firstError = (value) =>
+        Array.isArray(value) ? value[0] : value;
+      if (fieldErrors && creatingTeacherIndex != null) {
+        setErrors((prev) => {
+          const teacherErrors = [...(prev.teachers ?? [])];
+          teacherErrors[creatingTeacherIndex] = {
+            ...(teacherErrors[creatingTeacherIndex] ?? {}),
+            ...(fieldErrors.email
+              ? { email: firstError(fieldErrors.email) }
+              : {}),
+            ...(fieldErrors.username
+              ? { username: firstError(fieldErrors.username) }
+              : {}),
+          };
+          return { ...prev, teachers: teacherErrors };
+        });
+      }
+      if (fieldErrors?.students) {
+        setErrors((prev) => {
+          const studentErrors = students.map(
+            (_, index) => prev.students?.[index] ?? {}
+          );
+          Object.entries(fieldErrors.students).forEach(([index, rowErrors]) => {
+            // The API indexes only new students; the form also contains rows
+            // for students selected from the existing-account directory.
+            const newStudentIndex = Number(index);
+            const rowIndex = newStudentRowIndexes[newStudentIndex];
+            if (!Number.isInteger(rowIndex)) return;
+            const normalizedRowErrors = Object.fromEntries(
+              Object.entries(rowErrors).map(([field, value]) => [
+                field,
+                firstError(value),
+              ])
+            );
+            studentErrors[rowIndex] = {
+              ...studentErrors[rowIndex],
+              ...normalizedRowErrors,
+            };
+          });
+          return { ...prev, students: studentErrors };
+        });
+      }
       const message =
         err?.response?.data?.error ||
         err?.response?.data?.detail ||
@@ -440,7 +589,7 @@ export default function CreateClassAccountsScreen({ navigation }) {
       </View>
 
       <ScrollView contentContainerStyle={styles.scrollCanvas} keyboardShouldPersistTaps="handled">
-        {/* Class details */}
+        {/* ─────────────────────────── 1. Class Details ─────────────────────────── */}
         <View style={styles.sectionHeaderRow}>
           <View style={styles.sectionTitleIndicator} />
           <Text style={styles.sectionTitleText}>Class Details</Text>
@@ -515,7 +664,81 @@ export default function CreateClassAccountsScreen({ navigation }) {
           </View>
         </View>
 
-        {/* Teachers */}
+        {/* ─────────────────────────── 2. Class Config ─────────────────────────── */}
+        <View style={styles.sectionHeaderRow}>
+          <View style={styles.sectionTitleIndicator} />
+          <Text style={styles.sectionTitleText}>Class Config</Text>
+        </View>
+
+        <View style={styles.card}>
+          <Text style={styles.presetIntro}>
+            Start from a preset, or choose Custom to see every setting.
+          </Text>
+
+          {CLASS_PRESETS.map((preset) => (
+            <PresetCard
+              key={preset.id}
+              active={presetMode === preset.id}
+              icon={preset.icon}
+              title={preset.title}
+              description={preset.description}
+              tags={preset.tags}
+              onPress={() => applyPreset(preset.id)}
+            />
+          ))}
+
+          <PresetCard
+            active={presetMode === CUSTOM_PRESET.id}
+            icon={CUSTOM_PRESET.icon}
+            title={CUSTOM_PRESET.title}
+            description={CUSTOM_PRESET.description}
+            tags={CUSTOM_PRESET.tags}
+            onPress={() => applyPreset(CUSTOM_PRESET.id)}
+          />
+
+          {presetMode === 'custom' && (
+            <View style={styles.customPanel}>
+              <Text style={styles.customPanelTitle}>All Settings</Text>
+              <Text style={styles.customPanelHint}>
+                Turn on everything this class should use.
+              </Text>
+
+              <View style={styles.switchRow}>
+                <View style={styles.switchLabelWrap}>
+                  <Text style={styles.switchLabel}>Assignment Based</Text>
+                  <Text style={styles.switchHint}>Show and manage assignments.</Text>
+                </View>
+                <Switch
+                  value={isAssignmentBased}
+                  onValueChange={value => {
+                    setIsAssignmentBased(value);
+                    setErrors(prev => ({ ...prev, mode: undefined }));
+                  }}
+                  trackColor={{ false: BRONZE_COLORS.borderLight, true: BRONZE_COLORS.bronzeBright }}
+                  thumbColor={BRONZE_COLORS.surfaceWhite}
+                />
+              </View>
+              <View style={styles.switchRow}>
+                <View style={styles.switchLabelWrap}>
+                  <Text style={styles.switchLabel}>Log Based</Text>
+                  <Text style={styles.switchHint}>Show and manage daily logs.</Text>
+                </View>
+                <Switch
+                  value={isLogBased}
+                  onValueChange={value => {
+                    setIsLogBased(value);
+                    setErrors(prev => ({ ...prev, mode: undefined }));
+                  }}
+                  trackColor={{ false: BRONZE_COLORS.borderLight, true: BRONZE_COLORS.bronzeBright }}
+                  thumbColor={BRONZE_COLORS.surfaceWhite}
+                />
+              </View>
+              {errors.mode ? <Text style={styles.fieldErrorText}>{errors.mode}</Text> : null}
+            </View>
+          )}
+        </View>
+
+        {/* ───────────────────────────── 3. Teachers ───────────────────────────── */}
         <View style={styles.sectionHeaderRow}>
           <View style={styles.sectionTitleIndicator} />
           <Text style={styles.sectionTitleText}>Teachers</Text>
@@ -656,7 +879,7 @@ export default function CreateClassAccountsScreen({ navigation }) {
           <Text style={styles.addRowButtonText}>Add Teacher</Text>
         </Pressable>
 
-        {/* Students */}
+        {/* ───────────────────────────── 4. Students ───────────────────────────── */}
         <View style={styles.sectionHeaderRow}>
           <View style={styles.sectionTitleIndicator} />
           <Text style={styles.sectionTitleText}>Students</Text>
@@ -749,6 +972,16 @@ export default function CreateClassAccountsScreen({ navigation }) {
                       </Text>
                     </View>
                   )}
+
+                  <Field
+                    label="Email (optional)"
+                    value={student.email}
+                    onChangeText={(t) => updateStudentRow(index, { email: t })}
+                    placeholder="student@al-hidaya.org"
+                    keyboardType="email-address"
+                    autoCapitalize="none"
+                    error={rowErr.email}
+                  />
                 </>
               )}
             </View>
@@ -799,6 +1032,42 @@ function ModeToggle({ mode, existingLabel, newLabel, onChange }) {
         </Text>
       </Pressable>
     </View>
+  );
+}
+
+function PresetCard({ active, icon, title, description, tags, onPress }) {
+  return (
+    <Pressable
+      style={[styles.presetCard, active && styles.presetCardActive]}
+      onPress={onPress}
+    >
+      <View style={[styles.presetIconWrap, active && styles.presetIconWrapActive]}>
+        <Ionicons
+          name={icon}
+          size={20}
+          color={active ? BRONZE_COLORS.surfaceWhite : BRONZE_COLORS.bronzeBright}
+        />
+      </View>
+
+      <View style={{ flex: 1 }}>
+        <View style={styles.presetTitleRow}>
+          <Text style={[styles.presetTitle, active && styles.presetTitleActive]}>{title}</Text>
+          {active && (
+            <Ionicons name="checkmark-circle" size={18} color={BRONZE_COLORS.success} />
+          )}
+        </View>
+        <Text style={styles.presetDescription}>{description}</Text>
+        {tags && tags.length > 0 && (
+          <View style={styles.presetTagsRow}>
+            {tags.map((tag) => (
+              <View key={tag} style={styles.presetTag}>
+                <Text style={styles.presetTagText}>{tag}</Text>
+              </View>
+            ))}
+          </View>
+        )}
+      </View>
+    </Pressable>
   );
 }
 
@@ -993,6 +1262,69 @@ const styles = StyleSheet.create({
 
   row2: { flexDirection: 'row', gap: 16 },
   row2Item: { flex: 1 },
+
+  presetIntro: { fontSize: 13, color: BRONZE_COLORS.textMuted, marginBottom: 14 },
+
+  presetCard: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 12,
+    borderWidth: 1.5,
+    borderColor: BRONZE_COLORS.borderLight,
+    borderRadius: 12,
+    backgroundColor: BRONZE_COLORS.surfaceWhite,
+    padding: 14,
+    marginBottom: 10,
+  },
+  presetCardActive: {
+    borderColor: BRONZE_COLORS.bronzeBright,
+    backgroundColor: BRONZE_COLORS.badgeBg,
+  },
+  presetIconWrap: {
+    width: 40,
+    height: 40,
+    borderRadius: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: BRONZE_COLORS.badgeBg,
+  },
+  presetIconWrapActive: { backgroundColor: BRONZE_COLORS.bronzeBright },
+  presetTitleRow: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  presetTitle: { fontSize: 15, fontWeight: '700', color: BRONZE_COLORS.textDark },
+  presetTitleActive: { color: BRONZE_COLORS.bronzeDeep },
+  presetDescription: { fontSize: 13, color: BRONZE_COLORS.textMuted, marginTop: 2 },
+  presetTagsRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 8 },
+  presetTag: {
+    backgroundColor: BRONZE_COLORS.surfaceWhite,
+    borderWidth: 1,
+    borderColor: BRONZE_COLORS.borderLight,
+    borderRadius: 999,
+    paddingHorizontal: 10,
+    paddingVertical: 3,
+  },
+  presetTagText: { fontSize: 11, fontWeight: '700', color: BRONZE_COLORS.bronzeAccent },
+
+  customPanel: {
+    borderWidth: 1.5,
+    borderStyle: 'dashed',
+    borderColor: BRONZE_COLORS.bronzeBright,
+    borderRadius: 12,
+    backgroundColor: BRONZE_COLORS.bgCanvas,
+    padding: 14,
+  },
+  customPanelTitle: { fontSize: 14, fontWeight: '700', color: BRONZE_COLORS.bronzeDeep },
+  customPanelHint: { fontSize: 12, color: BRONZE_COLORS.textMuted, marginBottom: 6 },
+
+  switchRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+    paddingVertical: 8,
+  },
+  switchLabelWrap: { flex: 1 },
+  switchLabel: { fontSize: 14, fontWeight: '700', color: BRONZE_COLORS.textDark },
+  switchHint: { fontSize: 12, color: BRONZE_COLORS.textMuted, marginTop: 2 },
 
   fieldGroup: { marginBottom: 14 },
   fieldLabel: { fontSize: 13, fontWeight: '600', color: BRONZE_COLORS.textMuted, marginBottom: 6 },

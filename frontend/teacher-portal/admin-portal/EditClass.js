@@ -36,6 +36,7 @@ import AdminSidebar from '../components/AdminSidebar';
 import { brand, brandImages } from '../constants/brand';
 import { colors, spacing, radii, fonts } from '../constants/theme.js';
 import useAdminLayout, { DRAWER_WIDTH } from '../components/useAdminLayout';
+import { getClassMode } from '../utils/classMode';
 
 function confirmDialog(title, message) {
   if (Platform.OS === 'web') {
@@ -125,6 +126,12 @@ export default function EditClass({ route, navigation }) {
   const [schedule, setSchedule] = useState(course.schedule ?? '');
   const [room, setRoom] = useState(course.room ?? '');
   const [isActive, setIsActive] = useState(course.status === 'active' || course.status === true);
+  const [isAssignmentBased, setIsAssignmentBased] = useState(
+    () => getClassMode(course, course?.stats).assignmentBased
+  );
+  const [isLogBased, setIsLogBased] = useState(
+    () => getClassMode(course, course?.stats).logBased
+  );
 
   const [submitting, setSubmitting] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -133,6 +140,7 @@ export default function EditClass({ route, navigation }) {
   // Track whether the admin manually toggled rosters so late fetches don't clobber edits.
   const userTouchedTeachersRef = useRef(false);
   const userTouchedStudentsRef = useRef(false);
+  const classModeTouchedRef = useRef(false);
 
   // Teachers state + search
   const [allTeachers, setAllTeachers] = useState([]);
@@ -146,7 +154,7 @@ export default function EditClass({ route, navigation }) {
   // Students state + search
   const [allStudents, setAllStudents] = useState([]);
   const [selectedStudentIds, setSelectedStudentIds] = useState(() =>
-    normalizeIdList(course.students ?? course.student_ids ?? course.enrolled_students)
+    normalizeIdList(course.student_ids ?? course.students ?? course.enrolled_students)
   );
   const [studentSearch, setStudentSearch] = useState('');
   const [studentsLoading, setStudentsLoading] = useState(true);
@@ -207,7 +215,7 @@ export default function EditClass({ route, navigation }) {
       if (latestClass) {
         const serverTeachers = normalizeIdList(latestClass.teachers ?? latestClass.teacher_ids);
         const serverStudents = normalizeIdList(
-          latestClass.students ?? latestClass.student_ids ?? latestClass.enrolled_students
+          latestClass.student_ids ?? latestClass.students ?? latestClass.enrolled_students
         );
 
         if (!userTouchedTeachersRef.current) {
@@ -215,6 +223,11 @@ export default function EditClass({ route, navigation }) {
         }
         if (!userTouchedStudentsRef.current) {
           setSelectedStudentIds(serverStudents);
+        }
+        if (!classModeTouchedRef.current) {
+          const latestMode = getClassMode(latestClass, latestClass?.stats);
+          setIsAssignmentBased(latestMode.assignmentBased);
+          setIsLogBased(latestMode.logBased);
         }
       }
     } catch (err) {
@@ -279,6 +292,9 @@ export default function EditClass({ route, navigation }) {
     if (!program.trim()) newErrors.program = 'Program is required.';
     if (!schedule.trim()) newErrors.schedule = 'Schedule is required.';
     if (!room.trim()) newErrors.room = 'Room is required.';
+    if (!isAssignmentBased && !isLogBased) {
+      newErrors.mode = 'Select Assignment Based, Log Based, or both.';
+    }
     setErrors(newErrors);
     return Object.keys(newErrors).length === 0;
   }
@@ -294,6 +310,8 @@ export default function EditClass({ route, navigation }) {
       schedule: schedule.trim(),
       room: room.trim(),
       status: isActive,
+      is_assignment_based: isAssignmentBased,
+      is_log_based: isLogBased,
       teachers: normalizeIdList(selectedTeacherIds),
       students: normalizeIdList(selectedStudentIds),
     };
@@ -455,6 +473,49 @@ export default function EditClass({ route, navigation }) {
                   trackColor={{ false: colors.border, true: colors.primary }}
                   thumbColor={colors.textOnPrimary}
                 />
+              </View>
+
+              <View style={styles.modeSection}>
+                <Text style={styles.fieldLabel}>Class Mode</Text>
+                <View style={styles.statusRow}>
+                  <View>
+                    <Text style={styles.fieldLabel}>Assignment Based</Text>
+                    <Text style={styles.statusHint}>Assignments UI</Text>
+                  </View>
+                  <Switch
+                    value={isAssignmentBased}
+                    onValueChange={value => {
+                      classModeTouchedRef.current = true;
+                      setIsAssignmentBased(value);
+                      setErrors(prev => ({ ...prev, mode: undefined }));
+                    }}
+                    trackColor={{ false: colors.border, true: colors.primary }}
+                    thumbColor={colors.textOnPrimary}
+                  />
+                </View>
+                <View style={styles.statusRow}>
+                  <View>
+                    <Text style={styles.fieldLabel}>Log Based</Text>
+                    <Text style={styles.statusHint}>Daily logs UI</Text>
+                  </View>
+                  <Switch
+                    value={isLogBased}
+                    onValueChange={value => {
+                      classModeTouchedRef.current = true;
+                      setIsLogBased(value);
+                      setErrors(prev => ({ ...prev, mode: undefined }));
+                    }}
+                    trackColor={{ false: colors.border, true: colors.primary }}
+                    thumbColor={colors.textOnPrimary}
+                  />
+                </View>
+                {errors.mode ? <Text style={styles.fieldErrorText}>{errors.mode}</Text> : null}
+                <View style={styles.modeWarning}>
+                  <Ionicons name="information-circle-outline" size={18} color={colors.warning ?? colors.primary} />
+                  <Text style={styles.modeWarningText}>
+                    Changing modes preserves existing data, but hides or shows the corresponding UI.
+                  </Text>
+                </View>
               </View>
             </View>
 
@@ -704,6 +765,18 @@ const styles = StyleSheet.create({
     borderTopColor: colors.border,
   },
   statusHint: { fontSize: fonts.sizes.subtitle - 1, fontWeight: '700', color: colors.text, marginTop: 2 },
+
+  modeSection: { marginTop: spacing.md },
+  modeWarning: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: spacing.sm,
+    backgroundColor: colors.warningBg ?? colors.primaryLight,
+    borderRadius: radii.md,
+    padding: spacing.md,
+    marginTop: spacing.md,
+  },
+  modeWarningText: { flex: 1, fontSize: fonts.sizes.caption, color: colors.textMuted, lineHeight: 18 },
 
   rosterHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: spacing.xs },
   clearLink: { fontSize: fonts.sizes.caption, fontWeight: '700', color: colors.primary },

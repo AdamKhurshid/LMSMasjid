@@ -1,5 +1,6 @@
 from django.db import models
 from django.contrib.auth.models import AbstractUser
+from django.utils import timezone
 
 
 class User(AbstractUser):
@@ -42,9 +43,43 @@ class Class(models.Model):
     schedule = models.CharField(max_length=255, blank=True, null=True)
     room = models.CharField(max_length=255, blank=True, null=True)
     status = models.BooleanField(default = True)
+    is_assignment_based = models.BooleanField(default=True)
+    is_log_based = models.BooleanField(default=False)
     #schedule_days = models.CharField(max_length=255)
     #start_time = models.TimeField()
     #end_time = models.TimeField()
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                condition=(
+                    models.Q(is_assignment_based=True)
+                    | models.Q(is_log_based=True)
+                ),
+                name="class_has_at_least_one_tracking_mode",
+            )
+        ]
+
+    @property
+    def class_type(self):
+        if self.is_assignment_based and self.is_log_based:
+            return "hybrid"
+        if self.is_log_based:
+            return "log"
+        return "assignment"
+
+
+class Log(models.Model):
+    log_id = models.BigAutoField(primary_key=True)
+    student = models.ForeignKey(User, on_delete=models.CASCADE, related_name="reading_log")
+    logged_by = models.ForeignKey(Class, on_delete=models.CASCADE, related_name="student_reading_log")
+
+    comments = models.CharField(max_length=1000, null=True, blank=True)
+    date = models.DateField()
+    behavior = models.IntegerField(default=5, null=True, blank=True)
+    attendance = models.IntegerField(default=0) # 0 - Present, 1 - Absent, 2 - Excused Absence
+    attendance_updated_at = models.DateTimeField(default=timezone.now)
+
 
 class Assignment(models.Model):
     assignment_id = models.BigAutoField(primary_key=True)
@@ -60,13 +95,37 @@ class Assignment(models.Model):
 
 
 class QuranRange(models.Model):
-    assignment = models.ForeignKey(Assignment, related_name="quran_ranges", on_delete=models.CASCADE)
+    assignment = models.ForeignKey(
+        Assignment,
+        related_name="quran_ranges",
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+    )
+    log = models.ForeignKey(
+        Log,
+        related_name="ranges",
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+    )
 
     passed = models.BooleanField(null=True, blank=True)
     log_type = models.IntegerField(null=True, blank=True) # 0 - "Reading"   1 - "Memorization"   2 - "Review"
     surah = models.PositiveSmallIntegerField()
     ayah_init = models.PositiveSmallIntegerField()
     ayah_final = models.PositiveSmallIntegerField()
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                condition=(
+                    models.Q(assignment__isnull=False, log__isnull=True)
+                    | models.Q(assignment__isnull=True, log__isnull=False)
+                ),
+                name="quran_range_has_exactly_one_parent",
+            )
+        ]
 
 
 class Attendance_Log(models.Model):
@@ -82,6 +141,7 @@ class Attendance_Log(models.Model):
 
     status = models.CharField(max_length=20, choices=ATTENDANCE_CHOICES, default="Present")
     date = models.DateField()
+    attendance_updated_at = models.DateTimeField(default=timezone.now)
 
 
 class Report_Card(models.Model):

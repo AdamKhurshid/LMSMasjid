@@ -21,13 +21,17 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import api from '../api';
 import { useAuth } from '../context/AuthContext';
 import ParentHeader from './ParentHeader';
+import ClassModeBadge from '../components/ClassModeBadge';
+import { getUnifiedStats } from '../utils/classStats';
 import { colors, spacing, radii, fonts, shadow } from '../constants/theme';
 
-function formatMetric(value, suffix = '') {
-  if (value === null || value === undefined || Number.isNaN(Number(value))) {
-    return 'N/A';
-  }
-  return `${value}${suffix}`;
+function metricIcon(label) {
+  if (label.includes('Absence')) return 'calendar-outline';
+  if (label.includes('Score')) return 'stats-chart-outline';
+  if (label.includes('Memorized')) return 'star-outline';
+  if (label.includes('Reviewed')) return 'refresh-circle-outline';
+  if (label.includes('Behavior')) return 'heart-outline';
+  return 'person-outline';
 }
 
 function StatTile({ icon, label, value }) {
@@ -42,6 +46,9 @@ function StatTile({ icon, label, value }) {
 
 function ClassRow({ classroom, onPress }) {
   const stats = classroom?.stats ?? {};
+  const modeSource = { ...classroom, ...stats };
+  const statItems = getUnifiedStats(stats);
+
   return (
     <Pressable
       onPress={onPress}
@@ -57,27 +64,16 @@ function ClassRow({ classroom, onPress }) {
         <Ionicons name="chevron-forward" size={18} color={colors.textMuted} />
       </View>
 
+      <ClassModeBadge course={modeSource} style={styles.modeBadge} />
       <View style={styles.statGrid}>
-        <StatTile
-          icon="calendar-outline"
-          label="Attendance"
-          value={formatMetric(stats.attendance_pct, '%')}
-        />
-        <StatTile
-          icon="stats-chart-outline"
-          label="Avg Score"
-          value={formatMetric(stats.avg_score)}
-        />
-        <StatTile
-          icon="star-outline"
-          label="Memorized Pages"
-          value={formatMetric(stats.memorized_pages)}
-        />
-        <StatTile
-          icon="refresh-circle-outline"
-          label="Reviewed Pages"
-          value={formatMetric(stats.reviewed_pages)}
-        />
+        {statItems.map((item) => (
+          <StatTile
+            key={item.label}
+            icon={metricIcon(item.label)}
+            label={item.label}
+            value={item.value}
+          />
+        ))}
       </View>
     </Pressable>
   );
@@ -147,8 +143,11 @@ export default function ParentDashboard({ navigation }) {
   }, []);
 
   useEffect(() => {
-    fetchChildren();
-  }, [fetchChildren]);
+    const refresh = () => fetchChildren();
+    refresh();
+    const unsubscribe = navigation.addListener('focus', refresh);
+    return unsubscribe;
+  }, [fetchChildren, navigation]);
 
   async function handleSignOut() {
     await AsyncStorage.multiRemove(['authToken', 'refreshToken', 'rememberMe']);
@@ -321,6 +320,7 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     color: colors.text,
   },
+  modeBadge: { marginBottom: spacing.md },
   statGrid: {
     flexDirection: 'row',
     flexWrap: 'wrap',

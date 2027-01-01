@@ -16,10 +16,12 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import api from '../api.js';
 import AdminSidebar from '../components/AdminSidebar';
+import ClassModeBadge from '../components/ClassModeBadge';
 import { brand, brandImages } from '../constants/brand';
 import { colors, spacing, radii, fonts } from '../constants/theme.js';
 import useAdminLayout, { DRAWER_WIDTH } from '../components/useAdminLayout';
 import { confirmDialog, notify } from '../components/crossPlatformAlerts';
+import { getCommonClassStats, getUnifiedStats } from '../utils/classStats';
 
 function getCourseId(course) {
   return course?.id ?? course?._id ?? course?.class_id;
@@ -27,29 +29,6 @@ function getCourseId(course) {
 
 function getStudentId(student) {
   return student?.id ?? student?._id ?? student?.student_id;
-}
-
-function formatMetric(value, suffix = '') {
-  if (value === null || value === undefined || Number.isNaN(Number(value))) {
-    return 'N/A';
-  }
-  return `${value}${suffix}`;
-}
-
-function formatStatKey(key) {
-  return String(key)
-    .replace(/_/g, ' ')
-    .replace(/\b\w/g, (char) => char.toUpperCase());
-}
-
-function formatDynamicStatValue(key, value) {
-  if (value === null || value === undefined) return 'N/A';
-  if (typeof value === 'boolean') return value ? 'Yes' : 'No';
-  if (typeof value === 'object') return JSON.stringify(value);
-  if (String(key).endsWith('_pct') && typeof value === 'number') {
-    return `${value}%`;
-  }
-  return String(value);
 }
 
 export default function AdminStudentRoster({ route, navigation }) {
@@ -179,12 +158,14 @@ export default function AdminStudentRoster({ route, navigation }) {
   }, [classId, fetchStudentStatsForList]);
 
   useEffect(() => {
-    fetchClassStats();
-  }, [fetchClassStats]);
-
-  useEffect(() => {
-    fetchStudents();
-  }, [fetchStudents]);
+    const refresh = () => {
+      fetchClassStats();
+      fetchStudents();
+    };
+    refresh();
+    const unsubscribe = navigation.addListener('focus', refresh);
+    return unsubscribe;
+  }, [fetchClassStats, fetchStudents, navigation]);
 
   const filtered = search.trim()
     ? students.filter((s) => {
@@ -304,17 +285,9 @@ export default function AdminStudentRoster({ route, navigation }) {
     setMenuOpen(false);
   }
 
-  const classStatItems = classStats
-    ? [
-        { label: 'Class ID', value: formatMetric(classStats.class_id ?? classId) },
-        { label: 'Total Students', value: formatMetric(classStats.student_count) },
-        { label: 'Active Students', value: formatMetric(classStats.active_student_count) },
-        { label: 'Avg Attendance', value: formatMetric(classStats.avg_attendance_pct, '%') },
-        { label: 'Avg Assignment Score', value: formatMetric(classStats.avg_score) },
-        { label: 'Avg Memorized Pages', value: formatMetric(classStats.avg_memorized_pages) },
-        { label: 'Avg Reviewed Pages', value: formatMetric(classStats.avg_reviewed_pages) },
-      ]
-    : [];
+  const commonClassStatItems = classStats ? getCommonClassStats(classStats, classId) : [];
+  const classStatItems = classStats ? getUnifiedStats(classStats) : [];
+  const modeSource = classStats ? { ...course, ...classStats } : course;
 
   return (
     <SafeAreaView style={styles.safe} edges={['top', 'bottom', 'left', 'right']}>
@@ -381,7 +354,7 @@ export default function AdminStudentRoster({ route, navigation }) {
             </Pressable>
             <View style={styles.sectionTitleIndicator} />
             <Text style={styles.sectionTitleText} numberOfLines={1}>
-              {course?.title ?? course?.name ?? 'Course'} Roster
+              {course?.title ?? course?.class_name ?? course?.name ?? 'Course'} Roster
             </Text>
             <View style={{ flex: 1 }} />
             <Pressable style={styles.addButton} onPress={openAddModal}>
@@ -397,6 +370,7 @@ export default function AdminStudentRoster({ route, navigation }) {
                 <View style={styles.classStatsTitleRow}>
                   <Ionicons name="stats-chart-outline" size={18} color={colors.primary} />
                   <Text style={styles.classStatsTitle}>Class Statistics</Text>
+                  <ClassModeBadge course={modeSource} />
                 </View>
                 <Pressable onPress={fetchClassStats} hitSlop={8} style={styles.refreshBtn}>
                   <Ionicons name="refresh" size={15} color={colors.primary} />
@@ -413,7 +387,7 @@ export default function AdminStudentRoster({ route, navigation }) {
                 <Text style={styles.statsErrorText}>{classStatsError}</Text>
               ) : (
                 <View style={styles.classStatsGrid}>
-                  {classStatItems.map((item) => (
+                  {commonClassStatItems.concat(classStatItems).map((item) => (
                     <View key={item.label} style={styles.classStatTile}>
                       <Text style={styles.classStatLabel}>{item.label}</Text>
                       <Text style={styles.classStatValue}>{item.value}</Text>
@@ -615,10 +589,8 @@ function StudentRow({ student, statsEntry, statsLoading, onRemove, removing }) {
       ? (student.first_name.charAt(0) + student.last_name.charAt(0)).toUpperCase()
       : '?';
 
-  const statEntries =
-    statsEntry?.data && typeof statsEntry.data === 'object'
-      ? Object.entries(statsEntry.data)
-      : [];
+  const hasStats = statsEntry?.data && typeof statsEntry.data === 'object';
+  const statItems = hasStats ? getUnifiedStats(statsEntry.data) : [];
 
   return (
     <View style={styles.rowContainer}>
@@ -647,14 +619,12 @@ function StudentRow({ student, statsEntry, statsLoading, onRemove, removing }) {
           </View>
         ) : statsEntry?.error ? (
           <Text style={styles.statsErrorText}>{statsEntry.error}</Text>
-        ) : statEntries.length > 0 ? (
+        ) : statItems.length > 0 ? (
           <View style={styles.studentStatsGrid}>
-            {statEntries.map(([key, val]) => (
-              <View key={key} style={styles.studentStatChip}>
-                <Text style={styles.studentStatLabel}>{formatStatKey(key)}: </Text>
-                <Text style={styles.studentStatValue}>
-                  {formatDynamicStatValue(key, val)}
-                </Text>
+            {statItems.map((item) => (
+              <View key={item.label} style={styles.studentStatChip}>
+                <Text style={styles.studentStatLabel}>{item.label}: </Text>
+                <Text style={styles.studentStatValue}>{item.value}</Text>
               </View>
             ))}
           </View>

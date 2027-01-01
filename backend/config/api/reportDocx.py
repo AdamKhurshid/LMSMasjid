@@ -17,7 +17,7 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Inches, Pt, RGBColor
 
-from .models import (Assignment, Attendance_Log, Class, QuranRange,
+from .models import (Assignment, Attendance_Log, Class, Log, QuranRange,
                      Report_Card, User)
 from .resolvePages import resolvePages
 
@@ -31,6 +31,7 @@ SUBHEAD_FILL = "FFF2CC"
 FONT = "Arial"
 
 MEMORIZATION, REVIEW = 1, 2  # QuranRange.log_type
+PRESENT = 0                  # Log.attendance
 
 SCORE_ROWS = [
     ("Behavior", "behavior_score"),
@@ -89,6 +90,83 @@ def attendance_in_window(student_id, classroom_id, start_date, end_date):
     if end_date:
         attendance = attendance.filter(date__lte=end_date)
     return attendance
+
+
+def logs_in_window(student_id, classroom_id, start_date, end_date):
+    logs = Log.objects.filter(student_id=student_id)
+    if classroom_id is not None:
+        logs = logs.filter(logged_by_id=classroom_id)
+    if start_date:
+        logs = logs.filter(date__gte=start_date)
+    if end_date:
+        logs = logs.filter(date__lte=end_date)
+    return logs
+
+
+def compute_log_progress(logs):
+    """Progress from the original Log-based report generator."""
+    ranges = QuranRange.objects.filter(
+        log__in=logs,
+        passed=True,
+        log_type__in=[MEMORIZATION, REVIEW],
+    )
+    by_type = {MEMORIZATION: [], REVIEW: []}
+    for range_obj in ranges:
+        by_type[range_obj.log_type].append(
+            (range_obj.surah, range_obj.ayah_init, range_obj.ayah_final)
+        )
+
+    def summarize(items):
+        return {
+            "surahs": [
+                resolvePages.formatSurahSpan(s)
+                for s in resolvePages.mergeSurahRanges(items)
+            ],
+            "pages": [
+                resolvePages.formatPageSpan(p)
+                for p in resolvePages.mergePageRanges(items)
+            ],
+        }
+
+    return {
+        "memorized": summarize(by_type[MEMORIZATION]),
+        "reviewed": summarize(by_type[REVIEW]),
+    }
+
+
+def compute_log_stats(logs):
+    """Attendance and Quran totals from the original log-based reports."""
+    present_days, absent_days = set(), set()
+    for log in logs:
+        (present_days if log.attendance == PRESENT else absent_days).add(log.date)
+
+    present_logs = [log for log in logs if log.attendance == PRESENT]
+    ranges = QuranRange.objects.filter(log__in=present_logs).select_related("log")
+
+    ayahs = {MEMORIZATION: 0, REVIEW: 0}
+    session_days = {MEMORIZATION: set(), REVIEW: set()}
+    breakdown = {}
+    for range_obj in ranges:
+        count = abs(range_obj.ayah_final - range_obj.ayah_init) + 1
+        if range_obj.log_type in ayahs:
+            session_days[range_obj.log_type].add(range_obj.log.date)
+            if range_obj.passed:
+                ayahs[range_obj.log_type] += count
+        row = breakdown.setdefault(
+            range_obj.surah, {"surah": range_obj.surah, "ayahs": 0, "sessions": 0}
+        )
+        row["ayahs"] += count
+        row["sessions"] += 1
+
+    return {
+        "total_sessions": len(present_days),
+        "absent_days": len(absent_days - present_days),
+        "total_ayahs_memorized": ayahs[MEMORIZATION],
+        "total_ayahs_reviewed": ayahs[REVIEW],
+        "memorization_sessions": len(session_days[MEMORIZATION]),
+        "review_sessions": len(session_days[REVIEW]),
+        "surah_breakdown": [breakdown[k] for k in sorted(breakdown)],
+    }
 
 
 def compute_progress(assignments):
@@ -322,8 +400,8 @@ def _section_heading(doc, text):
     run.font.color.rgb = TITLE_BLUE
 
 
-def _progress_section(doc, progress, period_text):
-    _section_heading(doc, "Progress")
+def _progress_section(doc, progress, period_text, title="Progress"):
+    _section_heading(doc, title)
     if period_text:
         para = doc.add_paragraph()
         para.add_run(period_text).italic = True
@@ -379,11 +457,31 @@ def build_trimester_report(report_card):
     _trimester_table(doc, trimester_cards(report_card))
 
     if report_card.start_date and report_card.end_date:
-        assignments = assignments_in_window(student.id, classroom.class_id,
-                                             report_card.start_date, report_card.end_date)
         period = (f"{TRIMESTER_TITLES[report_card.trimester]}: "
                   f"{_period(report_card.start_date, report_card.end_date)}")
-        _progress_section(doc, compute_progress(assignments), period)
+        hybrid = classroom.is_assignment_based and classroom.is_log_based
+        if classroom.is_assignment_based:
+            assignments = assignments_in_window(
+                student.id, classroom.class_id,
+                report_card.start_date, report_card.end_date,
+            )
+            _progress_section(
+                doc,
+                compute_progress(assignments),
+                period,
+                title="Assignment Progress" if hybrid else "Progress",
+            )
+        if classroom.is_log_based:
+            logs = logs_in_window(
+                student.id, classroom.class_id,
+                report_card.start_date, report_card.end_date,
+            )
+            _progress_section(
+                doc,
+                compute_log_progress(logs),
+                period,
+                title="Log Progress" if hybrid else "Progress",
+            )
     else:
         _section_heading(doc, "Progress")
         doc.add_paragraph("No trimester date range was saved with this report card, "
@@ -397,41 +495,67 @@ def build_trimester_report(report_card):
 def build_custom_range_report(student, classroom, start_date, end_date):
     """Returns (bytes, filename) for an ad-hoc date range."""
     class_id = classroom.class_id if classroom else None
-    assignments = list(assignments_in_window(student.id, class_id, start_date, end_date))
-    attendance = list(attendance_in_window(student.id, class_id, start_date, end_date))
-    stats = compute_stats(assignments, attendance)
     period = _period(start_date, end_date)
+    hybrid = bool(
+        classroom and classroom.is_assignment_based and classroom.is_log_based
+    )
 
     doc = _new_document()
     _title_block(doc, "Quran Progress Summary")
     _identity_table(doc, full_name(student), teacher_and_level(classroom),
                     extra_rows=[("Date Range", period)])
 
-    _section_heading(doc, "Summary")
-    table = _add_table(doc, 2, 4)
-    summary = [
-        ("Sessions", stats["total_sessions"]),
-        ("Absent Days", stats["absent_days"]),
-        ("Ayahs Memorized", f'{stats["total_ayahs_memorized"]} ({stats["memorization_sessions"]} sessions)'),
-        ("Ayahs Reviewed", f'{stats["total_ayahs_reviewed"]} ({stats["review_sessions"]} sessions)'),
-    ]
-    for i, (label, value) in enumerate(summary):
-        _write(table.cell(0, i), label, fill=SUBHEAD_FILL, size=11, align=WD_ALIGN_PARAGRAPH.CENTER)
-        _write(table.cell(1, i), value, size=11, align=WD_ALIGN_PARAGRAPH.CENTER)
-    doc.add_paragraph()
-
-    _progress_section(doc, compute_progress(assignments), "")
-
-    if stats["surah_breakdown"]:
+    def add_section(stats, progress, label=None):
+        summary_title = f"{label} Summary" if label else "Summary"
+        _section_heading(doc, summary_title)
+        table = _add_table(doc, 2, 4)
+        summary = [
+            ("Sessions", stats["total_sessions"]),
+            ("Absent Days", stats["absent_days"]),
+            ("Ayahs Memorized", f'{stats["total_ayahs_memorized"]} ({stats["memorization_sessions"]} sessions)'),
+            ("Ayahs Reviewed", f'{stats["total_ayahs_reviewed"]} ({stats["review_sessions"]} sessions)'),
+        ]
+        for i, (summary_label, value) in enumerate(summary):
+            _write(table.cell(0, i), summary_label, fill=SUBHEAD_FILL, size=11,
+                   align=WD_ALIGN_PARAGRAPH.CENTER)
+            _write(table.cell(1, i), value, size=11, align=WD_ALIGN_PARAGRAPH.CENTER)
         doc.add_paragraph()
-        _section_heading(doc, "Surah Breakdown")
-        table = _add_table(doc, 1 + len(stats["surah_breakdown"]), 3)
-        for i, label in enumerate(("Surah", "Sessions", "Ayahs Logged")):
-            _write(table.cell(0, i), label, fill=SUBHEAD_FILL, size=11)
-        for r, row in enumerate(stats["surah_breakdown"], start=1):
-            _write(table.cell(r, 0), resolvePages.surahName(row["surah"]), fill=LABEL_FILL)
-            _write(table.cell(r, 1), row["sessions"])
-            _write(table.cell(r, 2), row["ayahs"])
+
+        progress_title = f"{label} Progress" if label else "Progress"
+        _progress_section(doc, progress, "", title=progress_title)
+
+        if stats["surah_breakdown"]:
+            doc.add_paragraph()
+            breakdown_title = f"{label} Surah Breakdown" if label else "Surah Breakdown"
+            _section_heading(doc, breakdown_title)
+            table = _add_table(doc, 1 + len(stats["surah_breakdown"]), 3)
+            for i, column_label in enumerate(("Surah", "Sessions", "Ayahs Logged")):
+                _write(table.cell(0, i), column_label, fill=SUBHEAD_FILL, size=11)
+            for r, row in enumerate(stats["surah_breakdown"], start=1):
+                _write(table.cell(r, 0), resolvePages.surahName(row["surah"]), fill=LABEL_FILL)
+                _write(table.cell(r, 1), row["sessions"])
+                _write(table.cell(r, 2), row["ayahs"])
+
+    if classroom is None or classroom.is_assignment_based:
+        assignments = list(assignments_in_window(
+            student.id, class_id, start_date, end_date
+        ))
+        attendance = list(attendance_in_window(
+            student.id, class_id, start_date, end_date
+        ))
+        add_section(
+            compute_stats(assignments, attendance),
+            compute_progress(assignments),
+            label="Assignment" if hybrid else None,
+        )
+
+    if classroom is not None and classroom.is_log_based:
+        logs = list(logs_in_window(student.id, class_id, start_date, end_date))
+        add_section(
+            compute_log_stats(logs),
+            compute_log_progress(logs),
+            label="Log" if hybrid else None,
+        )
 
     filename = f"{full_name(student) or 'Student'} - Progress {start_date.isoformat()} to {end_date.isoformat()}.docx"
     return _to_bytes(doc), filename

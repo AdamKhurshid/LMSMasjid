@@ -13,9 +13,11 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import AdminSidebar from '../components/AdminSidebar';
+import ClassModeBadge from '../components/ClassModeBadge';
 import { brand, brandImages } from '../constants/brand';
 import useAdminLayout, { DRAWER_WIDTH } from '../components/useAdminLayout';
 import api from '../api.js';
+import { getCommonClassStats, getUnifiedStats } from '../utils/classStats';
 
 const BRONZE_COLORS = {
   bronzeAccent: '#9A6A3C',
@@ -34,16 +36,9 @@ function getCourseId(course) {
   return course?.id ?? course?._id ?? course?.class_id;
 }
 
-function formatMetric(value, suffix = '') {
-  if (value === null || value === undefined || Number.isNaN(Number(value))) {
-    return 'N/A';
-  }
-  return `${value}${suffix}`;
-}
-
 export default function CourseView({ route, navigation }) {
   const { course: initialCourse } = route.params;
-  const [course] = useState(initialCourse);
+  const [course, setCourse] = useState(initialCourse);
   const [teacherName, setTeacherName] = useState('');
 
   const [stats, setStats] = useState(null);
@@ -67,6 +62,10 @@ export default function CourseView({ route, navigation }) {
   const courseId = getCourseId(course);
   const teacherIds = course?.teachers ?? [];
   const teacherIdsKey = teacherIds.join(',');
+
+  useEffect(() => {
+    setCourse(initialCourse);
+  }, [initialCourse]);
 
   const fetchTeacherDetails = useCallback(async () => {
     if (teacherIds.length === 0) {
@@ -109,13 +108,39 @@ export default function CourseView({ route, navigation }) {
     }
   }, [courseId]);
 
+  const fetchCourse = useCallback(async () => {
+    if (courseId == null) return;
+
+    try {
+      const response = await api.get('/admin/classes/');
+      const classes = Array.isArray(response.data)
+        ? response.data
+        : response.data?.classes ?? response.data?.results ?? [];
+      const latestCourse = classes.find(
+        (item) => String(item.class_id ?? item.id) === String(courseId)
+      );
+      if (latestCourse) {
+        setCourse((current) => ({ ...current, ...latestCourse }));
+      }
+    } catch (err) {
+      console.error('Failed to refresh course details', err);
+    }
+  }, [courseId]);
+
   useEffect(() => {
     fetchTeacherDetails();
   }, [fetchTeacherDetails]);
 
   useEffect(() => {
-    fetchClassStats();
-  }, [fetchClassStats]);
+    const refreshCourse = () => {
+      fetchCourse();
+      fetchClassStats();
+    };
+
+    refreshCourse();
+    const unsubscribe = navigation.addListener('focus', refreshCourse);
+    return unsubscribe;
+  }, [fetchCourse, fetchClassStats, navigation]);
 
   const isActive = course?.status === 'active';
 
@@ -124,17 +149,9 @@ export default function CourseView({ route, navigation }) {
     setMenuOpen(false);
   }
 
-  const statItems = stats
-    ? [
-        { label: 'Class ID', value: formatMetric(stats.class_id ?? courseId) },
-        { label: 'Total Students', value: formatMetric(stats.student_count) },
-        { label: 'Active Students', value: formatMetric(stats.active_student_count) },
-        { label: 'Avg Attendance', value: formatMetric(stats.avg_attendance_pct, '%') },
-        { label: 'Avg Assignment Score', value: formatMetric(stats.avg_score) },
-        { label: 'Avg Memorized Pages', value: formatMetric(stats.avg_memorized_pages) },
-        { label: 'Avg Reviewed Pages', value: formatMetric(stats.avg_reviewed_pages) },
-      ]
-    : [];
+  const commonStatItems = stats ? getCommonClassStats(stats, courseId) : [];
+  const statItems = stats ? getUnifiedStats(stats) : [];
+  const modeSource = stats ? { ...course, ...stats } : course;
 
   return (
     <SafeAreaView style={styles.safe} edges={['top', 'bottom', 'left', 'right']}>
@@ -201,7 +218,7 @@ export default function CourseView({ route, navigation }) {
             </Pressable>
             <View style={styles.sectionTitleIndicator} />
             <Text style={styles.sectionTitleText} numberOfLines={1}>
-              {course?.title ?? course?.name ?? 'Course'}
+              {course?.title ?? course?.class_name ?? course?.name ?? 'Course'}
             </Text>
             <View style={{ flex: 1 }} />
             <Pressable
@@ -225,10 +242,11 @@ export default function CourseView({ route, navigation }) {
                   />
                 </View>
                 <View style={{ flex: 1 }}>
-                  <Text style={styles.courseTitle}>{course?.title ?? course?.name}</Text>
+                  <Text style={styles.courseTitle}>{course?.title ?? course?.class_name ?? course?.name ?? 'Class'}</Text>
                   {course?.program ? (
                     <Text style={styles.courseProgram}>{course.program}</Text>
                   ) : null}
+                  <ClassModeBadge course={modeSource} style={styles.modeBadge} />
                 </View>
                 <View style={[styles.badge, isActive ? styles.badgeActive : styles.badgeInactive]}>
                   <Text
@@ -283,7 +301,7 @@ export default function CourseView({ route, navigation }) {
                 </View>
               ) : (
                 <View style={styles.statsGrid}>
-                  {statItems.map((item) => (
+                  {commonStatItems.concat(statItems).map((item) => (
                     <View key={item.label} style={styles.statTile}>
                       <Text style={styles.statLabel}>{item.label}</Text>
                       <Text style={styles.statValue}>{item.value}</Text>
@@ -444,6 +462,7 @@ const styles = StyleSheet.create({
     textTransform: 'uppercase',
     letterSpacing: 0.5,
   },
+  modeBadge: { marginTop: 8 },
   badge: { paddingHorizontal: 12, paddingVertical: 6, borderRadius: 999 },
   badgeActive: { backgroundColor: BRONZE_COLORS.successBg },
   badgeInactive: { backgroundColor: '#F3F4F6' },

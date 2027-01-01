@@ -18,6 +18,10 @@ import { Ionicons } from '@expo/vector-icons';
 
 import api from '../api';
 import ParentHeader from './ParentHeader';
+import ClassModeBadge from '../components/ClassModeBadge';
+import ClassModeTabs from '../components/ClassModeTabs';
+import { getClassMode } from '../utils/classMode';
+import { getUnifiedStats } from '../utils/classStats';
 import { colors, spacing, radii, fonts, shadow } from '../constants/theme';
 
 const TYPE_LABELS = {
@@ -108,16 +112,74 @@ function AssignmentCard({ assignment, onPress }) {
   );
 }
 
+function metricIcon(label) {
+  if (label.includes('Absence')) return 'calendar-outline';
+  if (label.includes('Score')) return 'stats-chart-outline';
+  if (label.includes('Memorized')) return 'star-outline';
+  if (label.includes('Reviewed')) return 'refresh-circle-outline';
+  if (label.includes('Behavior')) return 'heart-outline';
+  return 'person-outline';
+}
+
+function UnifiedStatsPanel({ items }) {
+  return (
+    <View style={styles.statPanel}>
+      <View style={styles.statPanelHeader}>
+        <Ionicons name="stats-chart-outline" size={22} color={colors.primary} />
+        <Text style={styles.statPanelTitle}>Student Statistics</Text>
+      </View>
+      <View style={styles.statGrid}>
+        {items.map((item) => (
+          <View key={item.label} style={styles.statTile}>
+            <Ionicons name={metricIcon(item.label)} size={16} color={colors.primary} />
+            <Text style={styles.statValue}>{item.value}</Text>
+            <Text style={styles.statLabel}>{item.label}</Text>
+          </View>
+        ))}
+      </View>
+    </View>
+  );
+}
+
 export default function ParentAssignments({ route, navigation }) {
-  const { child, classroom } = route.params ?? {};
-  const studentId = child?.id;
-  const classId = classroom?.class_id;
+  const params = route.params ?? {};
+  const { child, classroom } = params;
+  const studentId = child?.id ?? child?.student_id ?? child?.user_id ?? child?._id;
+  const classId = classroom?.class_id ?? classroom?.id ?? classroom?.classId ?? classroom?._id;
+  const [classroomStats, setClassroomStats] = useState(classroom?.stats ?? {});
+  const stats = classroomStats;
+  const modeSource = { ...classroom, ...stats };
+  const mode = getClassMode(stats, classroom);
+  const statItems = getUnifiedStats(stats);
+  const initialTab = mode.logBased && (!mode.assignmentBased || params.initialTab === 'logs')
+    ? 'logs'
+    : 'assignments';
 
   const [assignments, setAssignments] = useState([]);
+  const [activeTab, setActiveTab] = useState(initialTab);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
 
+  const fetchClassroomStats = useCallback(async () => {
+    if (studentId == null || classId == null) return;
+    try {
+      const response = await api.get('/stats/student/', {
+        params: { student_id: studentId, class_id: classId },
+      });
+      setClassroomStats(response.data ?? {});
+    } catch (err) {
+      // Keep the last known statistics if a background refresh fails.
+      console.error('Failed to refresh student statistics:', err);
+    }
+  }, [studentId, classId]);
+
   const fetchAssignments = useCallback(async () => {
+    // Log-only classes and the log tab must not call the assignment API.
+    if (!mode.assignmentBased || activeTab !== 'assignments') {
+      setLoading(false);
+      setError(null);
+      return;
+    }
     if (studentId == null || classId == null) {
       setError('Missing student or class.');
       setLoading(false);
@@ -141,11 +203,21 @@ export default function ParentAssignments({ route, navigation }) {
     } finally {
       setLoading(false);
     }
-  }, [studentId, classId]);
+  }, [studentId, classId, mode.assignmentBased, activeTab]);
 
   useEffect(() => {
-    fetchAssignments();
-  }, [fetchAssignments]);
+    const refresh = () => {
+      fetchClassroomStats();
+      fetchAssignments();
+    };
+    refresh();
+    const unsubscribe = navigation.addListener('focus', refresh);
+    return unsubscribe;
+  }, [fetchClassroomStats, fetchAssignments, navigation]);
+
+  useEffect(() => {
+    setActiveTab(initialTab);
+  }, [initialTab]);
 
   function openTimeline(assignment) {
     navigation.navigate('ParentMemorizationTimeline', {
@@ -162,11 +234,18 @@ export default function ParentAssignments({ route, navigation }) {
   return (
     <SafeAreaView style={styles.safe}>
       <ParentHeader
-        title={childName || 'Assignments'}
+        title={childName || (activeTab === 'logs' ? 'Daily Logs' : 'Assignments')}
         subtitle={classroom?.class_name}
+        rightAction={<ClassModeBadge course={modeSource} />}
       />
 
-      {loading ? (
+      {mode.assignmentBased && mode.logBased ? (
+        <ClassModeTabs value={activeTab} onChange={setActiveTab} />
+      ) : null}
+
+      <UnifiedStatsPanel items={statItems} />
+
+      {activeTab === 'logs' && mode.logBased ? null : loading ? (
         <View style={styles.center}>
           <ActivityIndicator size="large" color={colors.primary} />
         </View>
@@ -182,6 +261,7 @@ export default function ParentAssignments({ route, navigation }) {
         <FlatList
           data={assignments}
           keyExtractor={(item) => String(item.id ?? item.assignment_id)}
+          style={styles.list}
           contentContainerStyle={styles.listContent}
           ListEmptyComponent={
             <View style={styles.center}>
@@ -200,6 +280,47 @@ export default function ParentAssignments({ route, navigation }) {
 
 const styles = StyleSheet.create({
   safe: { flex: 1, backgroundColor: colors.background },
+  statPanel: {
+    padding: spacing.lg,
+    gap: spacing.md,
+  },
+  statPanelHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+  },
+  statPanelTitle: {
+    fontSize: fonts.sizes.subtitle,
+    fontWeight: '800',
+    color: colors.text,
+  },
+  list: { flex: 1 },
+  statGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: spacing.sm,
+  },
+  statTile: {
+    flexGrow: 1,
+    flexBasis: '40%',
+    backgroundColor: colors.surface,
+    borderRadius: radii.md,
+    borderWidth: 1,
+    borderColor: colors.border,
+    padding: spacing.md,
+    alignItems: 'center',
+    gap: spacing.xs,
+  },
+  statValue: {
+    fontSize: fonts.sizes.subtitle,
+    fontWeight: '800',
+    color: colors.text,
+  },
+  statLabel: {
+    fontSize: fonts.sizes.caption,
+    color: colors.textMuted,
+    textAlign: 'center',
+  },
   center: {
     flex: 1,
     alignItems: 'center',
